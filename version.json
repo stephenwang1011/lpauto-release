@@ -2,8 +2,8 @@
   "versionName": "5.3.22",
   "versionCode": 5003022,
   "tagName": "v5.3.22",
-  "publishedAt": "2026-12-10T06:21:30Z",
+  "publishedAt": "2026-12-10T06:38:01Z",
   "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v5.3.22/-5.3.22.apk",
-  "sha256": "abfc3b267e67a7a6dd2d42e2ece9bd31e556dad36aaa97b97238b8e015dc832d",
+  "sha256": "01b9b5125dcee46606a14d73dfeaaa7dcf2300f18540754a2d23c74afc9802c9",
   "updateDescription": "1. 修复轨迹回放抵达终点停车后车速未归零的问题\n2. 升级版本更新通道至官方 Release 仓库，支持多线路加速与安装包完整性校验"
 }
