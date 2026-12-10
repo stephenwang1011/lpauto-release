@@ -10,8 +10,9 @@
 
 ## 📥 官方唯一下载渠道
 
-- **GitHub Releases（推荐）**：**[点击下载最新签名正式版 APK](https://github.com/stephenwang1011/lpauto-release/releases/latest)**
-- **蒲公英在线分发页**：**[https://www.pgyer.com/lingpaozhikong](https://www.pgyer.com/lingpaozhikong)**（应用支持后台自动检测新版本并弹窗一键升级）
+- **最新版安装包直链（推荐）**：**[点击直接下载最新版 APK (`lpauto-latest.apk`)](https://github.com/stephenwang1011/lpauto-release/releases/latest/download/lpauto-latest.apk)**
+- **国内加速直链（免代理）**：**[点击通过国内镜像高速下载最新版 APK](https://ghfast.top/https://github.com/stephenwang1011/lpauto-release/releases/latest/download/lpauto-latest.apk)**
+- **历史版本与更新说明**：**[查看 GitHub Releases 发布列表](https://github.com/stephenwang1011/lpauto-release/releases/latest)**（应用支持后台自动检测新版本、多线路加速下载与 SHA-256 签名完整性校验）
 
 ---
 
@@ -95,7 +96,7 @@
 | 系统要求 | Android 8.0 及以上（`Android 8.0 ~ Android 15+`） |
 | 安装包体积 | 约 `3.0 MiB`（`arm64-v8a` / `armeabi-v7a`） |
 | 最新发布版本 | [![GitHub 最新版本](https://img.shields.io/github/v/release/stephenwang1011/lpauto-release?label=Release)](https://github.com/stephenwang1011/lpauto-release/releases/latest) |
-| 备用下载页 | [蒲公英分发页](https://www.pgyer.com/lingpaozhikong) |
+| 最新版直链下载 | [GitHub 官方直链](https://github.com/stephenwang1011/lpauto-release/releases/latest/download/lpauto-latest.apk) · [国内镜像直链](https://ghfast.top/https://github.com/stephenwang1011/lpauto-release/releases/latest/download/lpauto-latest.apk) |
 
 ---
 
