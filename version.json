@@ -1,9 +1,9 @@
 {
-  "versionName": "5.3.29",
-  "versionCode": 5003029,
-  "tagName": "v5.3.29",
-  "publishedAt": "2026-12-11T03:48:56Z",
-  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v5.3.29/-5.3.29.apk",
-  "sha256": "2e74a5f40b90b3ad95de13824c85b513240b87bb338da4af92a9a8c1f77122cb",
-  "updateDescription": "1. 修复方向盘加热无法远程开启与关闭的问题，大幅提升座椅与方向盘控制响应速度\n2. 焕新首页四轮胎压卡片，采用半透微晶底盘透视与引线仪表设计\n3. 设置页开放「动态轨迹服务配置」入口，内置私有部署教程与采集源码仓库指引\n4. 修复桌面小组件空调制暖状态底色显示，优化深色模式行驶状态文字清晰度"
+  "versionName": "5.4.0",
+  "versionCode": 5004000,
+  "tagName": "v5.4.0",
+  "publishedAt": "2026-12-12T15:23:47Z",
+  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v5.4.0/-5.4.0.apk",
+  "sha256": "634ca2b2794558aaf37f02a5bf2bf26013d08a413dfda63c3ae67325267fb3bf",
+  "updateDescription": "1. 新增「充后行驶」实时里程与独立「充后里程」页面，记录每次充电时段、度数、费用、起止电量进度及充后行驶里程\n2. 升级动态轨迹回放深浅模式座舱地图调色、轨迹高对比立体护边及双指缩放无闪烁过渡\n3. 修复健康充电关闭（上限100%）时打开页面误显示为开启90%的问题\n4. 修复空调开启、极速降温与一键制热意外联动除霜及预设跳变问题，优化调温与风量滑动同步\n5. 修复无通风配置车型开启座椅加热时闪现通风按钮的问题\n6. 优化定时空调参数防抖与回滚，取消保存时立即关窗与关遮阳帘的误触发"
 }
