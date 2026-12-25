@@ -794,6 +794,7 @@ class TelemetrySample:
     ac_target_temp_c: Optional[float] = None
     open_windows: Tuple[str, ...] = ()
     open_doors: Tuple[str, ...] = ()
+    bcm_power_on: Optional[bool] = None
 
 
 def _find_object(root: Any, predicate: Callable[[Dict[str, Any]], bool]) -> Optional[Dict[str, Any]]:
@@ -991,6 +992,11 @@ def parse_telemetry(
     ac_target_temp_c = _parse_ac_target_temp_c(
         signal_map.get("2183") if signal_map.get("2183") is not None else signal_map.get("acSetting")
     )
+    bcm_power_on = _parse_strict_binary_state(
+        signal_map.get("1258") if signal_map.get("1258") is not None else signal_map.get("bcmKeyPositionOn3"),
+        true_tokens=("1", "true", "on"),
+        false_tokens=("0", "false", "off"),
+    )
     open_windows = _parse_open_windows(signal_map, car_type=car_type)
     open_doors = _parse_open_doors(signal_map)
 
@@ -1033,6 +1039,7 @@ def parse_telemetry(
         locked=locked,
         ac_on=ac_on,
         ac_target_temp_c=ac_target_temp_c,
+        bcm_power_on=bcm_power_on,
         open_windows=open_windows,
         open_doors=open_doors,
     )
