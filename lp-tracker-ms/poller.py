@@ -1197,15 +1197,31 @@ class TripSegmentProcessor:
                     self.db.append_point(trip_id, point_sample, distance_km=updated_dist)
                     point_recorded = True
 
-                # 结单安全锁：
-                # 1. 挂 P 挡 + 车速为 0 + 整车已下电（1944 == 0）直接判定停稳结单（15s 内秒出轨迹）；
+                # 结单安全锁（严格对齐手机端 TripReconciliationEngine.isVehiclePoweredOnForCooldown，全系兼容 C16/C10/B10 等 1944 常驻上报 v4/v5 的车型）：
+                # 1. 挂 P 挡 + 车速为 0 + 已下电离车（1944 in 0,3 / 1258==0 / 已闭锁且空调关闭且全车门关闭 / T-Box sts 已休眠冻结 >=90s）立即结单（15~30s 秒出轨迹）；
                 # 2. 车速为 0 + 已进入插枪/充电态（charge_state in 1,2,4,5,6）直接按插枪前电量结单，防止快充倒灌；
-                # 3. 挂 P 挡但整车仍通电且未插枪（如离车供电去洗手间/服务区简餐/接人），保留 1800s（30 分钟）防拆单缓冲期，
-                #    同时在首次挂 P 挡停稳第 0 秒记录到达快照（时间 + 电量 + 油量），若超时或后续下电未续驶，按第 0 秒快照干净结单。
+                # 3. 挂 P 挡但整车仍通电（如车内未锁门休息，或锁门开着离车供电吹空调 AC1），保留 1800s（30 分钟）防拆单缓冲期，
+                #    同时在首次挂 P 挡停稳第 0 秒记录到达快照（时间 + 电量 + 油量），若超时或后续下电锁车未续驶，按第 0 秒快照干净结单。
+                sts_frozen_asleep = (
+                    prev_sample is not None
+                    and not prev_sample.is_driving
+                    and sample.ts_ms > 0
+                    and prev_sample.ts_ms == sample.ts_ms
+                    and (sample.received_at_ms - sample.ts_ms) >= 90_000
+                )
+                locked_and_shut_off = (
+                    sample.locked is True
+                    and sample.ac_on is not True
+                    and not sample.open_doors
+                )
+                explicit_power_off = (
+                    sample.vehicle_state in (0, 3)
+                    or sample.bcm_power_on is False
+                )
                 powered_off_parked = (
                     explicitly_parked
                     and is_stopped_speed
-                    and sample.vehicle_state == 0
+                    and (explicit_power_off or locked_and_shut_off or sts_frozen_asleep)
                 )
                 cooldown_elapsed = (
                     parked_since is not None
@@ -1310,7 +1326,7 @@ class TripSegmentProcessor:
                         if sample.charge_state == 1
                         else (
                             self.config.standby_interval_sec
-                            if sample.vehicle_state == 1
+                            if (sample.vehicle_state == 1 and not powered_off_parked)
                             else resolve_parked_interval_sec(sample.received_at_ms, self.config)
                         )
                     )
