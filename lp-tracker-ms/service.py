@@ -15,8 +15,8 @@ from leap_client import LeapClient, LeapSession
 from ota_updater import OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfigValidationError
 
-TRACKER_SERVICE_VERSION = "6.4.13"
-TRACKER_SERVICE_VERSION_CODE = 6_004_013
+TRACKER_SERVICE_VERSION = "6.4.14"
+TRACKER_SERVICE_VERSION_CODE = 6_004_014
 WEB_AUTH_COOKIE_NAME = "lp_tracker_session"
 WEB_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 3600
 
@@ -329,7 +329,7 @@ class TrackerService:
             self.poller.consecutive_errors = 0
             self.poller.consecutive_waf_blocks = 0
             self.poller.last_error = ""
-            self.poller.wake()
+            self.poller.wake(reason="session_import")
             return {"ok": True, "session": updated.masked_summary()}
 
     def clear_session(self) -> Dict[str, Any]:
@@ -674,11 +674,12 @@ class TrackerService:
             "JUMP_HIGH_SPEED",
             "API_ERROR",
             "WAF_CIRCUIT_BREAKER",
+            "TOKEN_REFRESH_FAIL",
             "CONTAINER_BOOT",
             "START_NO_GPS",
             "PARK_DRIFT_FILTERED",
         }
-        boundary_actions = {"trip_started", "trip_completed", "api_error", "poller_boot", "pre_drive_ready"}
+        boundary_actions = {"trip_started", "trip_completed", "api_error", "poller_boot", "pre_drive_ready", "auth_refresh"}
 
         enriched: List[Dict[str, Any]] = []
         appended_cnt = 0
@@ -741,10 +742,25 @@ class TrackerService:
             }
             enriched.append(item)
 
-        poller_cfg = self.poller.status_snapshot().get("config") or {}
+        poller_snap = self.poller.status_snapshot()
+        poller_cfg = poller_snap.get("config") or {}
+        sess_obj = self.db.load_session()
+        car_model = (sess_obj.selected_car_type if sess_obj and sess_obj.selected_car_type else "未知").strip()
+        try:
+            db_stats = self.db.get_stats(vin=eff_vin or None)
+        except Exception:
+            db_stats = {}
+        db_backend = str(db_stats.get("backend") or ("sqlite" if self.db.is_sqlite else "postgresql"))
+        db_trips = int(db_stats.get("trip_count") or 0)
+        db_pts = int(db_stats.get("point_count") or 0)
+        started_ms = int(getattr(self.poller, "started_at_ms", 0) or 0)
+        uptime_h = round(max(0.0, (cur_now - started_ms) / 3_600_000.0), 2) if started_ms > 0 else 0.0
         header_lines = [
             f"=== 离谱汽车 · 云端采集诊断日志 v{TRACKER_SERVICE_VERSION} (已自动脱敏：不含原始经纬度与完整VIN) ===",
-            f"导出时间(北京): {_fmt_bj(cur_now)} | 车辆: {self._mask_vin_for_diag(eff_vin)}",
+            (
+                f"导出时间(北京): {_fmt_bj(cur_now)} | 车辆: {self._mask_vin_for_diag(eff_vin)} | "
+                f"车型: {car_model} | 存储: {db_backend}({db_trips}趟/{db_pts}点) | 进程运行: {uptime_h}h"
+            ),
             f"查询时间窗: {_fmt_bj(start_ms)} ~ {_fmt_bj(end_ms)} | 仅看异常: {'是' if abnormal_only else '否'}",
             (
                 f"调度配置: 行车={poller_cfg.get('driving_interval_sec', 15)}s, "
@@ -775,7 +791,9 @@ class TrackerService:
             vs_txt = str(it["vehicle_state"]) if it["vehicle_state"] is not None else "-"
             lk_txt = ("L" if it["locked"] == 1 else "U") if it["locked"] is not None else "-"
             ac_txt = ("AC1" if it["ac_on"] == 1 else "AC0") if it["ac_on"] is not None else "-"
-            veh_col = f"{g_txt}/{spd_txt}kmh/v{vs_txt}/{lk_txt}/{ac_txt}"
+            chg_st = it.get("charge_state")
+            chg_txt = f"/C{chg_st}" if (chg_st is not None and int(chg_st) != 0) else ""
+            veh_col = f"{g_txt}/{spd_txt}kmh/v{vs_txt}/{lk_txt}/{ac_txt}{chg_txt}"
             odo_txt = f"{it['mileage_km']:.1f}" if it["mileage_km"] is not None else "--"
             soc_txt = f"{it['soc']:.1f}%" if it["soc"] is not None else "--"
             if it["fuel_soc"] is not None:
