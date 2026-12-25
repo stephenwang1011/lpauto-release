@@ -4434,9 +4434,9 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   let latestDiagReportText = "";
 
   function classifyDiagTagClass(act, rc) {
-    if (act === "api_error" || rc === "API_ERROR" || rc === "WAF_CIRCUIT_BREAKER") return "dg-err";
+    if (act === "api_error" || rc === "API_ERROR" || rc === "WAF_CIRCUIT_BREAKER" || rc === "TOKEN_REFRESH_FAIL") return "dg-err";
     if (rc === "NO_GPS_COORD" || rc === "STS_BACKWARD" || rc === "JUMP_MAX_DIST" || rc === "JUMP_HIGH_SPEED" || rc === "START_NO_GPS" || rc === "PARK_DRIFT_FILTERED") return "dg-warn";
-    if (act === "pre_drive_ready" || act === "parked_boost" || act === "boost_wake") return "dg-pre";
+    if (act === "pre_drive_ready" || act === "parked_boost" || act === "boost_wake" || act === "auth_refresh") return "dg-pre";
     if (act === "trip_started" || act === "point_recorded" || act === "trip_completed") return "dg-good";
     return "dg-idle";
   }
@@ -4505,7 +4505,8 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const vsTxt = it.vehicle_state != null ? ("v" + it.vehicle_state) : "-";
         const lkTxt = it.locked === 1 ? "闭锁" : (it.locked === 0 ? "解锁" : "-");
         const acTxt = it.ac_on === 1 ? "空调开" : (it.ac_on === 0 ? "空调关" : "-");
-        const vehTxt = gTxt + " · " + spdTxt + " · " + vsTxt + " · " + lkTxt + " · " + acTxt;
+        const chgPart = (it.charge_state != null && Number(it.charge_state) !== 0) ? (" · C" + it.charge_state) : "";
+        const vehTxt = gTxt + " · " + spdTxt + " · " + vsTxt + " · " + lkTxt + " · " + acTxt + chgPart;
         let odoTxt = it.mileage_km != null ? (Number(it.mileage_km).toFixed(1) + "km") : "--";
         if (it.soc != null) odoTxt += " / 电" + Number(it.soc).toFixed(1) + "%";
         if (it.fuel_soc != null) odoTxt += "·油" + Number(it.fuel_soc).toFixed(1) + "%";
