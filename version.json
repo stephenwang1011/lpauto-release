@@ -1,9 +1,9 @@
 {
-  "versionName": "6.4.11",
-  "versionCode": 6004011,
-  "tagName": "v6.4.11",
-  "publishedAt": "2026-12-25T08:56:31Z",
-  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.4.11/-6.4.11.apk",
-  "sha256": "a43b4cccaf32500a65a501779748d76c555f129cacbbce50e7adf6048212596a",
-  "updateDescription": "1. 对齐零跑官方 1.23.08 最新协议请求头基线（统一 User-Agent 为 okhttp/4.12.0、x-subversion 为 3.26.5-1），提升双端请求兼容性\n2. 优化蓝牙数字钥匙与云端轨迹联动：近场扫到车辆广播时即提前唤醒云端进入预备快采，配合锁车深度休眠降频实现起步零漏点\n3. 轨迹采集服务端同步升级至 v6.4.11：新增锁车深度休眠自适应阶梯降频、WAF 长冷却熔断、采集日志一键清空与全链路公网安全加固\n4. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
+  "versionName": "6.4.13",
+  "versionCode": 6004013,
+  "tagName": "v6.4.13",
+  "publishedAt": "2026-12-25T14:46:07Z",
+  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.4.13/-6.4.13.apk",
+  "sha256": "7ce7e2e3e2fc6a1cf0274e50429935749fa92db7fb574222ff68e1e4f7040618",
+  "updateDescription": "1. 修复 C16/C10 等四叶草架构车型锁车后云端延迟 30 分钟结单及短时二次出行合并产生重复行程卡片的问题（现锁车关空调后 15~30 秒即刻生成轨迹，并自动自愈已有重复碎片）\n2. 优化首页空调与车载冰箱并排卡片排版，拉宽「车内」与温度数值的呼吸间距并对齐双卡片文字基线\n3. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
 }
