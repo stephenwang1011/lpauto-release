@@ -1,23 +1,23 @@
 {
-  "latestVersion": "6.4.13",
-  "latestVersionCode": 6004013,
+  "latestVersion": "6.4.14",
+  "latestVersionCode": 6004014,
   "requiresDockerRebuild": false,
-  "summary": "修复 C16/C10 等四叶草架构车型（1944 常驻 v4/v5）锁车后延迟 30 分钟结单与短时二次出行误合并问题，现锁车关空调后 15~30 秒即刻结单并减少每次停车 60 次无效轮询",
+  "summary": "升级 Web 采集诊断日志全维度可观测性：新增车型/运行时表头、挂 P 挡冷却阻断原因与结单摘要、1258/充电功率/哨兵标注、唤醒触发源及慢请求/Token续期留痕",
   "highlights": [
-    "修复 C16/C10/B10 等车型 1944 上报 v4/v5 导致锁车后空等 30 分钟才结单及中途停车 11~29 分钟再出发被错合为一单的问题（同步解析 1258 电源挡位 + 锁车且空调关闭即刻结单，真离车供电开空调仍保留 30 分钟不断单）",
-    "每次停好锁车后 15~30 秒秒出轨迹回放，并直接省去每次停车后长达半小时的 60 次 30s 无效空刷，防风控隐身更彻底",
-    "保留官方 1.23.08 请求头像素级对齐（okhttp/4.12.0 + x-subversion 3.26.5-1）、锁车深度休眠阶梯降频与全套公网安全加固"
+    "诊断日志可观测性全面升级（零坐标零隐私）：新增车型/库容量/运行时长表头、COOLDOWN_WAIT 未结单原因(hold=...)与结单里程电量摘要、1258电源/充电功率/哨兵状态标注、非定时唤醒源(trig=...)及慢请求耗时/Token续期事件留痕",
+    "保留 v6.4.13 C16/C10 等四叶草架构车型锁车关空调 15~30 秒即刻结单修复（减少每次停车 60 次无效轮询）",
+    "保留官方 1.23.08 请求头对齐（okhttp/4.12.0 + x-subversion 3.26.5-1）、锁车深度休眠阶梯降频与全套公网安全加固"
   ],
   "files": {
-    "app.py": "5b5a9cfbed2694d3416d496a225b94abe6ec88c4baae23978b7d8882435fcd50",
+    "app.py": "f1d6b374dde28c1cd524a762f59abc40d3e91dad4213e15b600de8be3f450af7",
     "bootstrap.py": "452b84b939d9614e61da61692e7ec27152c7809d939810d40794162632a60798",
     "db.py": "e107767b6bc9125683823493fc6a30ac7b7566b4e01e18af11a7b8e015d9cedf",
     "guide.html": "1e850bfc2b17750a122c02c07aec5efdf39e26ffb72ec70a7a62cf9d6f2b4786",
-    "leap_client.py": "0314541cdcdcc4e35cf7c64cdefd1a0162e12feca0f846facb69a8f0aaddcc33",
+    "leap_client.py": "5f5447e8abc41e7e3d5dbb82d39ab3aab2a815d3cec6b87d22132cab2755a410",
     "ota_updater.py": "4c4a105c4ddd71800a2ce6e61d129bad1f78bc20c4cea187c107cfc9f7dc5c34",
-    "poller.py": "0154a88bb27b65c81c4d935ea23db9b8dede9cbb6a0d0101311cc38e71cc0bf3",
+    "poller.py": "ac9d768e0251aec4151a816eca6c321e7e07fb3e1d24c4fd9ae5b560898aa4b7",
     "requirements.txt": "f4c72b7296154157c461f14c0784910ff8280e78112aebca2c3898c7e36a7a56",
-    "service.py": "58b802c6d031b6049f4328bc3977fa904b5ab4fc48e45e8f4bcfe0eea5f37cd2",
-    "web_ui.py": "1382450d5c0fa22e06c5a89cf1c52cc0516fd6513d0dca1daf22154dc700db58"
+    "service.py": "280a8d518fa5a531b9d7761c7be615965f149e6cab6b0d85ba20a25bd050f30e",
+    "web_ui.py": "1c876190eb7e888472f890d1e786d18d77547f80b301c1817b30f3a435b19687"
   }
 }
