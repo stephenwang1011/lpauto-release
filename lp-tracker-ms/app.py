@@ -509,7 +509,7 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
 
     @app.post("/api/poll/once", dependencies=[Depends(require_secret)])
     def api_poll_once() -> Dict[str, Any]:
-        return service.poller.poll_once()
+        return service.poller.poll_once(trigger="api_once")
 
     @app.post("/api/poller/control", dependencies=[Depends(require_secret)])
     def api_poller_control(req: PollerControlRequest) -> Dict[str, Any]:
