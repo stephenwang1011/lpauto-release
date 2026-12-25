@@ -1168,6 +1168,7 @@ class LeapClient:
         http_session: Optional[requests.Session] = None,
         timeout_sec: float = 20.0,
         on_session_updated: Optional[Callable[[LeapSession], None]] = None,
+        on_diag_event: Optional[Callable[[str, str], None]] = None,
     ):
         self.session = session
         self.http = http_session or requests.Session()
@@ -1183,6 +1184,14 @@ class LeapClient:
                 pass
         self.timeout_sec = timeout_sec
         self.on_session_updated = on_session_updated
+        self.on_diag_event = on_diag_event
+
+    def _emit_diag(self, reason_code: str, note: str = "") -> None:
+        if self.on_diag_event is not None:
+            try:
+                self.on_diag_event(reason_code, note)
+            except Exception:
+                pass
 
     def _notify_updated(self) -> None:
         if self.on_session_updated is not None:
@@ -1469,6 +1478,9 @@ class LeapClient:
         )
         self.session.new_auth = self._extract_new_auth(resp)
         self._notify_updated()
+        exp_ms = self.session.new_auth.access_token_expires_at
+        ttl_note = f"ttl={max(0, (exp_ms - now_ms()) // 60_000)}m" if exp_ms > 0 else "ok"
+        self._emit_diag("TOKEN_REFRESH_GW_OK", ttl_note)
         return self.session.new_auth
 
     def refresh_old_token(self) -> OldAuth:
@@ -1505,6 +1517,7 @@ class LeapClient:
             token_obtained_at=now_ms(),
         )
         self._notify_updated()
+        self._emit_diag("TOKEN_REFRESH_OLD_OK", "getnewtoken_ok")
         try:
             self.exchange_new_gateway()
         except Exception:
@@ -1521,31 +1534,37 @@ class LeapClient:
             gw_err = exc
             err_low = str(exc).lower()
             if exc.http_status == 405 or (exc.http_status == 403 and ("aliyun_waf" in err_low or "waf" in err_low)):
+                self._emit_diag("TOKEN_REFRESH_FAIL", f"gw_waf={str(exc)[:90]}")
                 raise
         except Exception as exc:
             gw_err = exc
 
-        if not self.session.old_auth:
-            if gw_err is not None:
-                raise gw_err
-        if not self.session.phone:
-            # 无手机号时无法调用 getnewtoken，仅当旧 token 仍有效时尝试直接换票；失败则原样上抛网关续期的真实异常
-            try:
-                self.exchange_new_gateway()
-                if self.session.new_auth and self.session.new_auth.access_token != prev_token:
-                    return
-            except LeapApiError as ex_err:
-                ex_low = str(ex_err).lower()
-                if ex_err.http_status == 405 or (ex_err.http_status == 403 and ("aliyun_waf" in ex_low or "waf" in ex_low)):
-                    raise
-            except Exception:
-                pass
-            if gw_err is not None:
-                raise gw_err
+        try:
+            if not self.session.old_auth:
+                if gw_err is not None:
+                    raise gw_err
+            if not self.session.phone:
+                # 无手机号时无法调用 getnewtoken，仅当旧 token 仍有效时尝试直接换票；失败则原样上抛网关续期的真实异常
+                try:
+                    self.exchange_new_gateway()
+                    if self.session.new_auth and self.session.new_auth.access_token != prev_token:
+                        self._emit_diag("TOKEN_REFRESH_EXCHANGE_OK", "old_token_exchange_ok")
+                        return
+                except LeapApiError as ex_err:
+                    ex_low = str(ex_err).lower()
+                    if ex_err.http_status == 405 or (ex_err.http_status == 403 and ("aliyun_waf" in ex_low or "waf" in ex_low)):
+                        raise
+                except Exception:
+                    pass
+                if gw_err is not None:
+                    raise gw_err
 
-        self.refresh_old_token()
-        if not self.session.new_auth or self.session.new_auth.access_token == prev_token:
-            self.exchange_new_gateway()
+            self.refresh_old_token()
+            if not self.session.new_auth or self.session.new_auth.access_token == prev_token:
+                self.exchange_new_gateway()
+        except Exception as final_exc:
+            self._emit_diag("TOKEN_REFRESH_FAIL", f"err={str(final_exc)[:90]}")
+            raise
 
     def ensure_fresh_access_token(self) -> None:
         if not self.session.new_auth:
