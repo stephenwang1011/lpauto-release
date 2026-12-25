@@ -6,7 +6,8 @@
 3. 上电待命、停车结单缓冲期、或 App/蓝牙唤醒预备（5 分钟）：每 POLL_STANDBY_SEC（默认 30s）采样一次；
 4. 日间停车休眠态（05:00~00:30 北京时间）：每 POLL_PARKED_SEC（默认 90s）并叠加 ±15% 随机抖动（约 76~104s），覆盖早 5 点出行与午夜晚归；
 5. 凌晨静默休眠态（00:30~05:00 北京时间）：降频至 POLL_NIGHT_PARKED_SEC（默认 180s / 3 分钟）叠加随机抖动，兼顾低请求量与凌晨突发出行前段轨迹完整性；
-6. 过滤 GPS 异常跳变与原地重复噪点；回 P 档未下电且未充电静止满 PARK_FINISH_SEC（默认 1800s / 30 分钟）自动结单，锁车下电或插枪充电立即结单。
+6. 过滤 GPS 异常跳变与原地重复噪点；P 挡下电或插枪充电立即结单，停稳后确认由未锁转为已锁则从首次锁车起等待 90 秒结单，
+   否则沿用 PARK_FINISH_SEC（默认 1800s / 30 分钟）停车缓冲。
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ import os
 import random
 import re
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -401,6 +402,57 @@ def is_location_jump(
     return False
 
 
+@dataclass
+class _ParkLockWatch:
+    """同一次停稳期间，先看到未锁，再用两条不同的车辆快照确认锁车。"""
+
+    trip_id: int
+    last_ts_ms: int = 0
+    saw_unlocked: bool = False
+    lock_since_ms: int = 0
+    confirmed: bool = False
+
+    def cancel(self) -> None:
+        self.saw_unlocked = False
+        self.lock_since_ms = 0
+        self.confirmed = False
+
+    def observe(self, sample: TelemetrySample, mileage_moved: bool) -> bool:
+        ts = sample.ts_ms
+        now = sample.received_at_ms
+        # 部分车辆在 P/N 均上报 2。仅用于筛选静止候选，不据此认定已挂 P 挡。
+        if (
+            sample.gear not in {"2", "0", "P", "PARK", "P挡", "N", "NEUTRAL", "N挡"}
+            or sample.speed_kmh != 0
+            or mileage_moved
+            or sample.locked is None
+            or not sample.has_vehicle_timestamp
+            or ts <= 0
+            or ts < self.last_ts_ms
+        ):
+            self.cancel()
+            return False
+
+        if ts > self.last_ts_ms:
+            self.last_ts_ms = ts
+            if not -5_000 <= now - ts <= 60_000:
+                self.cancel()
+                return False
+            if not sample.locked:
+                self.cancel()
+                self.saw_unlocked = True
+            elif self.saw_unlocked:
+                if self.lock_since_ms:
+                    self.confirmed = True
+                else:
+                    self.lock_since_ms = now
+        elif not sample.locked and self.lock_since_ms:
+            self.cancel()
+
+        # 休眠后可能一直返回同一快照。重复帧只允许已确认的锁车等待期走完。
+        return self.confirmed and now - self.lock_since_ms >= 90_000
+
+
 class TripSegmentProcessor:
     """无网络依赖的纯轨迹切分与写库处理器（便于独立单元测试）。"""
 
@@ -408,6 +460,7 @@ class TripSegmentProcessor:
         self.db = db
         self.config = config or PollerConfig()
         self._last_sample_by_vin: Dict[str, TelemetrySample] = {}
+        self._park_lock_by_vin: Dict[str, _ParkLockWatch] = {}
         self._parked_since_by_vin: Dict[str, int] = {}
         self._parked_end_ts_by_vin: Dict[str, int] = {}
         self._parked_end_soc_by_vin: Dict[str, Optional[float]] = {}
@@ -434,11 +487,13 @@ class TripSegmentProcessor:
 
     def clear_samples(self) -> None:
         self._last_sample_by_vin.clear()
+        self._park_lock_by_vin.clear()
         self._pre_drive_until_ms_by_vin.clear()
         self._ac_on_since_ms_by_vin.clear()
         self._boost_until_ms = 0
 
     def _clear_parked_cooldown_snapshot(self, vin: str) -> None:
+        self._park_lock_by_vin.pop(vin, None)
         self._parked_since_by_vin.pop(vin, None)
         self._parked_end_ts_by_vin.pop(vin, None)
         self._parked_end_soc_by_vin.pop(vin, None)
@@ -498,6 +553,9 @@ class TripSegmentProcessor:
                         self._parked_end_fuel_soc_by_vin[vin] = (
                             float(cd["end_fuel_soc"]) if cd.get("end_fuel_soc") is not None else None
                         )
+                        lock = cd.get("park_lock")
+                        if isinstance(lock, dict) and saved_tid == trip_id == lock.get("trip_id"):
+                            self._park_lock_by_vin[vin] = _ParkLockWatch(**lock)
                         return
                 except Exception:
                     pass
@@ -750,6 +808,9 @@ class TripSegmentProcessor:
                     "end_fuel_soc": self._parked_end_fuel_soc_by_vin.get(vin),
                     "mileage_km": active.get("end_mileage") if active else None,
                 }
+                watch = self._park_lock_by_vin.get(vin)
+                if watch and watch.trip_id == cd_payload["trip_id"]:
+                    cd_payload["park_lock"] = asdict(watch)
                 self.db.set_meta(f"runtime_park_cooldown_{vin}", json.dumps(cd_payload, separators=(",", ":")))
             except Exception:
                 pass
@@ -1052,6 +1113,10 @@ class TripSegmentProcessor:
                 valid, dist_m, _, _ = self._valid_for_trip_detailed(last_pt, sample)
                 diag_dist_m = dist_m
                 self._ensure_park_cooldown_resumed(vin, trip_id, active_trip, last_pt, sample, prev_sample)
+                watch = self._park_lock_by_vin.get(vin)
+                if watch is None or watch.trip_id != trip_id:
+                    watch = self._park_lock_by_vin[vin] = _ParkLockWatch(trip_id)
+                lock_ready = watch.observe(sample, mileage_moved)
                 parked_since = self._parked_since_by_vin.get(vin)
                 is_stopped_speed = sample.speed_kmh is None or sample.speed_kmh <= 0.0
                 last_activity_ts = (
@@ -1127,8 +1192,9 @@ class TripSegmentProcessor:
                 # 结单安全锁：
                 # 1. 挂 P 挡 + 车速为 0 + 整车已下电（1944 == 0）直接判定停稳结单（15s 内秒出轨迹）；
                 # 2. 车速为 0 + 已进入插枪/充电态（charge_state in 1,2,4,5,6）直接按插枪前电量结单，防止快充倒灌；
-                # 3. 挂 P 挡但整车仍通电且未插枪（如离车供电去洗手间/服务区简餐/接人），保留 1800s（30 分钟）防拆单缓冲期，
-                #    同时在首次挂 P 挡停稳第 0 秒记录到达快照（时间 + 电量 + 油量），若超时或后续下电未续驶，按第 0 秒快照干净结单。
+                # 3. 停稳后观察到未锁转为已锁，且两条车辆快照确认锁车，首次锁车满 90 秒后结单；
+                # 4. 其余临停保留原有防拆单缓冲期（默认 30 分钟），
+                #    缓冲期间未续驶时，按首次停稳的到达快照（时间 + 电量 + 油量）结单。
                 powered_off_parked = (
                     explicitly_parked
                     and is_stopped_speed
@@ -1138,7 +1204,7 @@ class TripSegmentProcessor:
                     parked_since is not None
                     and (sample.received_at_ms - parked_since) >= self.config.park_finish_sec * 1000
                 )
-                if powered_off_parked or charging_started_parked or cooldown_elapsed or stale_after_restart:
+                if powered_off_parked or charging_started_parked or lock_ready or cooldown_elapsed or stale_after_restart:
                     final_dist = (
                         updated_dist
                         if updated_dist is not None
@@ -1223,15 +1289,14 @@ class TripSegmentProcessor:
                     self._gps_dist_by_trip_id.pop(trip_id, None)
                     self._clear_parked_cooldown_snapshot(vin)
                     action = "trip_completed"
-                    reason_code = (
-                        "FINISH_CHARGING"
-                        if charging_started_parked
-                        else (
-                            "FINISH_POWER_OFF"
-                            if powered_off_parked
-                            else ("FINISH_RESTART_STALE" if stale_after_restart else "FINISH_TIMEOUT_30M")
-                        )
-                    )
+                    if charging_started_parked:
+                        reason_code = "FINISH_CHARGING"
+                    elif powered_off_parked:
+                        reason_code = "FINISH_POWER_OFF"
+                    elif lock_ready:
+                        reason_code = "FINISH_LOCK_90S"
+                    else:
+                        reason_code = "FINISH_RESTART_STALE" if stale_after_restart else "FINISH_TIMEOUT_30M"
                     next_interval = (
                         self.config.charging_interval_sec
                         if sample.charge_state == 1
@@ -1277,6 +1342,8 @@ class TripSegmentProcessor:
                         diag_note = f"drift={dist_m:.1f}m"
                     else:
                         reason_code = "COOLDOWN_WAIT"
+                    if watch.lock_since_ms and reason_code == "COOLDOWN_WAIT":
+                        reason_code = "LOCK_GRACE_90S" if watch.confirmed else "LOCK_WAIT_CONFIRM"
                     next_interval = self.config.standby_interval_sec
             else:
                 self._clear_parked_cooldown_snapshot(vin)

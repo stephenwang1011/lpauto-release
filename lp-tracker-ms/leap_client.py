@@ -792,6 +792,7 @@ class TelemetrySample:
     ac_target_temp_c: Optional[float] = None
     open_windows: Tuple[str, ...] = ()
     open_doors: Tuple[str, ...] = ()
+    has_vehicle_timestamp: bool = True  # 本地接收时间兜底时不可用于判断车辆快照是否更新
 
 
 def _find_object(root: Any, predicate: Callable[[Dict[str, Any]], bool]) -> Optional[Dict[str, Any]]:
@@ -886,8 +887,9 @@ def parse_telemetry(
     ):
         lat, lon = None, None
 
-    ts_ms = resolve_timestamp_ms(raw_ts, recv_ms)
-    if ts_ms > recv_ms + 60_000:
+    ts_ms = resolve_timestamp_ms(raw_ts, 0)
+    has_vehicle_timestamp = 0 < ts_ms <= recv_ms + 60_000
+    if not has_vehicle_timestamp:
         ts_ms = recv_ms
 
     speed_kmh = _to_float(signal_map.get("1319") if "1319" in signal_map else signal_map.get("speed"))
@@ -1000,6 +1002,7 @@ def parse_telemetry(
         vin=vin,
         ts_ms=ts_ms,
         received_at_ms=recv_ms,
+        has_vehicle_timestamp=has_vehicle_timestamp,
         lat=lat,
         lon=lon,
         coord_system="GCJ02",
