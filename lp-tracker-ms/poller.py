@@ -17,6 +17,7 @@ import os
 import random
 import re
 import threading
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1280,6 +1281,15 @@ class TripSegmentProcessor:
                         distance_km=final_dist,
                         end_fuel_soc=settled_end_fuel_soc,
                     )
+                    settled_pts = int(active_trip.get("point_count") or 0) + (1 if point_recorded else 0)
+                    s_soc_val = active_trip.get("start_soc")
+                    dist_tag = f"dist={final_dist:.2f}km" if final_dist is not None else "dist=--"
+                    soc_tag = (
+                        f",soc={float(s_soc_val):.1f}->{float(settled_end_soc):.1f}%"
+                        if (s_soc_val is not None and settled_end_soc is not None)
+                        else (f",end_soc={float(settled_end_soc):.1f}%" if settled_end_soc is not None else "")
+                    )
+                    diag_note = f"{dist_tag}{soc_tag},pts={settled_pts}"
                     try:
                         self.db.auto_inherit_known_trip_locations(vin=vin)
                     except Exception:
@@ -1366,6 +1376,28 @@ class TripSegmentProcessor:
                         diag_note = f"drift={dist_m:.1f}m"
                     else:
                         reason_code = "COOLDOWN_WAIT"
+
+                    eff_cd_since = self._parked_since_by_vin.get(vin) or sample.received_at_ms
+                    cd_waited_s = max(0, int((sample.received_at_ms - eff_cd_since) // 1000))
+                    if not explicitly_parked:
+                        hold_tag = f"gear={sample.gear or '?'}"
+                    else:
+                        holds: List[str] = []
+                        if sample.open_doors:
+                            holds.append("door_open")
+                        if sample.locked is False:
+                            holds.append("unlocked")
+                        elif sample.locked is None:
+                            holds.append("lock_unknown")
+                        if sample.ac_on is True:
+                            holds.append("ac_on")
+                        if sample.bcm_power_on is True:
+                            holds.append("bcm_on")
+                        if not holds:
+                            holds.append(f"v={sample.vehicle_state}")
+                        hold_tag = "+".join(holds)
+                    cd_summary = f"cd={cd_waited_s}/{self.config.park_finish_sec}s,hold={hold_tag}"
+                    diag_note = f"{diag_note},{cd_summary}" if diag_note else cd_summary
                     next_interval = self.config.standby_interval_sec
             else:
                 self._clear_parked_cooldown_snapshot(vin)
@@ -2103,6 +2135,7 @@ class BackgroundTrackPoller:
         self._thread: Optional[threading.Thread] = None
         self._http_session = requests.Session()
 
+        self.started_at_ms: int = now_ms()
         self.last_poll_ms: int = 0
         self.last_result: Dict[str, Any] = {}
         self.last_error: str = ""
@@ -2110,6 +2143,7 @@ class BackgroundTrackPoller:
         self.consecutive_waf_blocks: int = 0
         self.next_interval_sec: int = self.config.parked_interval_sec
         self._last_boost_reason: str = ""
+        self._pending_wake_trigger: str = ""
         self._geo_lock = threading.Lock()
         self._geo_cache: List[Tuple[float, float, str]] = []
         self._amap_backfill_attempted: set[Tuple[int, str]] = set()
@@ -2132,7 +2166,7 @@ class BackgroundTrackPoller:
                 gap_sec = round((poll_ts - self._prev_diag_poll_ts_ms) / 1000.0, 1)
             if entry.get("gap_prev_sec") is None and gap_sec is not None:
                 entry = {**entry, "gap_prev_sec": gap_sec}
-            if entry.get("action") not in ("boost_wake", "poller_boot", "ota_event"):
+            if entry.get("action") not in ("boost_wake", "poller_boot", "ota_event", "auth_refresh"):
                 self._prev_diag_poll_ts_ms = poll_ts
             self._diag_ring.append(entry)
             if persist_to_db:
@@ -2252,10 +2286,17 @@ class BackgroundTrackPoller:
         if not paused:
             self.consecutive_errors = 0
             self.consecutive_waf_blocks = 0
-            self.wake()
+            self.wake(reason="resume")
 
-    def wake(self) -> None:
+    def wake(self, reason: str = "") -> None:
+        if reason:
+            self._pending_wake_trigger = str(reason).strip()[:28]
         self._wake_event.set()
+
+    def _consume_wake_trigger(self) -> str:
+        trig = self._pending_wake_trigger
+        self._pending_wake_trigger = ""
+        return trig
 
     def _apply_schedule_jitter(self, base_sec: int, action: str) -> int:
         if action in ("parked_idle", "charging_active") or (
@@ -2291,7 +2332,7 @@ class BackgroundTrackPoller:
         woke = False
         # 距上次采样满 25 秒才立即唤醒，防止高频前后台切换导致短时间重复请求零跑网关
         if cur_ms - self.last_poll_ms >= 25_000:
-            self.wake()
+            self.wake(reason=f"boost:{self._last_boost_reason}")
             woke = True
         if woke:
             self._record_diag_event(
@@ -2318,6 +2359,22 @@ class BackgroundTrackPoller:
             "woke": woke,
         }
 
+    def _on_client_auth_diag(self, reason_code: str, note: str = "") -> None:
+        self._record_diag_event(
+            {
+                "vin": "SYSTEM",
+                "poll_ts_ms": now_ms(),
+                "sts_ts_ms": None,
+                "trip_id": None,
+                "action": "auth_refresh",
+                "reason_code": str(reason_code or "TOKEN_REFRESH")[:48],
+                "has_gps": 0,
+                "next_wait_sec": 0,
+                "note": (note or "")[:160],
+            },
+            persist_to_db=True,
+        )
+
     def _build_client(self, session: LeapSession) -> LeapClient:
         if self._client_factory is not None:
             return self._client_factory(session)
@@ -2325,9 +2382,41 @@ class BackgroundTrackPoller:
             session=session,
             http_session=self._http_session,
             on_session_updated=self.db.save_session,
+            on_diag_event=self._on_client_auth_diag,
         )
 
-    def poll_once(self) -> Dict[str, Any]:
+    @staticmethod
+    def _compose_sample_diag_note(
+        base_note: str,
+        sample: TelemetrySample,
+        is_driving: bool,
+        trigger: str,
+        http_ms: int,
+    ) -> str:
+        parts: List[str] = []
+        clean_base = (base_note or "").strip()
+        if clean_base:
+            parts.append(clean_base)
+        if sample.bcm_power_on is not None and "bcm=" not in clean_base:
+            parts.append("bcm=1" if sample.bcm_power_on else "bcm=0")
+        if sample.charge_state in (1, 2, 4, 5, 6) or (
+            not is_driving and sample.charging_power_kw is not None and sample.charging_power_kw >= 0.3
+        ):
+            p_txt = f"{sample.charging_power_kw:.1f}kW" if sample.charging_power_kw is not None else "--kW"
+            mode_txt = ",DC" if sample.is_fast_charge is True else (",AC" if sample.is_fast_charge is False else "")
+            parts.append(f"chg={sample.charge_state}({p_txt}{mode_txt})")
+        if sample.sentry_mode is True:
+            parts.append("sentry=1")
+        if sample.open_doors and "doors=" not in clean_base:
+            parts.append("doors=" + ",".join(sample.open_doors[:3]))
+        clean_trig = (trigger or "").strip()
+        if clean_trig and clean_trig != "timer":
+            parts.append(f"trig={clean_trig[:24]}")
+        if http_ms >= 1500:
+            parts.append(f"http={http_ms}ms")
+        return ",".join(parts)[:180]
+
+    def poll_once(self, trigger: str = "timer") -> Dict[str, Any]:
         with self._op_lock:
             session = self.db.load_session()
             if session is None or not session.selected_vin or not session.new_auth:
@@ -2336,8 +2425,10 @@ class BackgroundTrackPoller:
                 return {"ok": False, "error": self.last_error, "next_interval_sec": idle_sec}
 
             client = self._build_client(session)
+            t_req_start = time.monotonic()
             try:
                 sample = client.fetch_telemetry()
+                http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
                 result = self.processor.process_sample(sample)
                 self._maybe_reverse_geocode_sample(sample, str(result.get("action") or ""), result.get("trip_id"))
                 base_interval = int(result["next_interval_sec"])
@@ -2363,6 +2454,13 @@ class BackgroundTrackPoller:
                 self.consecutive_errors = 0
                 self.consecutive_waf_blocks = 0
                 self.next_interval_sec = scheduled_interval
+                full_note = self._compose_sample_diag_note(
+                    base_note=str(result.get("diag_note") or ""),
+                    sample=sample,
+                    is_driving=bool(result.get("is_driving")),
+                    trigger=trigger,
+                    http_ms=http_elapsed_ms,
+                )
                 self._record_diag_event(
                     {
                         "vin": sample.vin,
@@ -2383,12 +2481,13 @@ class BackgroundTrackPoller:
                         "has_gps": 1 if (sample.lat is not None and sample.lon is not None) else 0,
                         "dist_prev_m": result.get("dist_prev_m"),
                         "next_wait_sec": scheduled_interval,
-                        "note": str(result.get("diag_note") or ""),
+                        "note": full_note,
                     },
                     persist_to_db=(action_name != "parked_idle"),
                 )
                 return {"ok": True, **result}
             except LeapApiError as exc:
+                http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
                 err_ts = now_ms()
                 self.last_poll_ms = err_ts
                 self.consecutive_errors += 1
@@ -2417,6 +2516,7 @@ class BackgroundTrackPoller:
                     err_reason = "API_ERROR"
                 self.next_interval_sec = backoff
                 cur_act = self.db.get_active_trip(session.selected_vin)
+                trig_prefix = f"trig={trigger[:20]}," if (trigger and trigger != "timer") else ""
                 self._record_diag_event(
                     {
                         "vin": session.selected_vin,
@@ -2427,12 +2527,13 @@ class BackgroundTrackPoller:
                         "reason_code": err_reason,
                         "has_gps": 0,
                         "next_wait_sec": backoff,
-                        "note": f"err={self.last_error[:120]}",
+                        "note": f"{trig_prefix}http={http_elapsed_ms}ms,err={self.last_error[:110]}",
                     },
                     persist_to_db=True,
                 )
                 return {"ok": False, "error": self.last_error, "next_interval_sec": backoff}
             except Exception as exc:
+                http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
                 err_ts = now_ms()
                 self.last_poll_ms = err_ts
                 self.consecutive_errors += 1
@@ -2440,6 +2541,7 @@ class BackgroundTrackPoller:
                 backoff = min(300, 30 * (2 ** min(self.consecutive_errors - 1, 3)))
                 self.next_interval_sec = backoff
                 cur_act = self.db.get_active_trip(session.selected_vin)
+                trig_prefix = f"trig={trigger[:20]}," if (trigger and trigger != "timer") else ""
                 self._record_diag_event(
                     {
                         "vin": session.selected_vin,
@@ -2450,7 +2552,7 @@ class BackgroundTrackPoller:
                         "reason_code": "API_ERROR",
                         "has_gps": 0,
                         "next_wait_sec": backoff,
-                        "note": self.last_error[:120],
+                        "note": f"{trig_prefix}http={http_elapsed_ms}ms,{self.last_error[:110]}",
                     },
                     persist_to_db=True,
                 )
@@ -2458,13 +2560,17 @@ class BackgroundTrackPoller:
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
+            wake_trig = self._consume_wake_trigger()
             if self.is_paused():
                 wait_sec = 30
             else:
-                res = self.poll_once()
+                res = self.poll_once(trigger=wake_trig or "timer")
                 wait_sec = int(res.get("next_interval_sec") or self.config.parked_interval_sec)
 
             self._wake_event.clear()
+            self._pending_wake_trigger = ""
+            if not self.is_paused() and self.processor.is_boost_active() and wait_sec > self.config.standby_interval_sec:
+                wait_sec = self.config.standby_interval_sec
             # 可被 wake() 或 stop() 立即唤醒；等待期间顺手回收超时空闲的 Postgres 连接以保障 Neon 休眠
             deadline = now_ms() + wait_sec * 1000
             ticks = 0
@@ -2753,7 +2859,7 @@ class BackgroundTrackPoller:
             "POLLER_CFG_UPDATED",
             f"drv={new_cfg.driving_interval_sec}s,day={new_cfg.parked_interval_sec}s,night={new_cfg.night_parked_interval_sec}s({persisted_obj['night_start_hhmm']}-{persisted_obj['night_end_hhmm']})",
         )
-        self.wake()
+        self.wake(reason="cfg_update")
         return self.get_config_snapshot()
 
     def reset_dynamic_config(self) -> Dict[str, Any]:
@@ -2766,7 +2872,7 @@ class BackgroundTrackPoller:
             self._config_source = "default"
             self.next_interval_sec = resolve_parked_interval_sec(now_ms(), default_cfg)
         self.record_system_diag_event("POLLER_CFG_RESET", "restored_safe_defaults")
-        self.wake()
+        self.wake(reason="cfg_reset")
         return self.get_config_snapshot()
 
     def status_snapshot(self) -> Dict[str, Any]:
