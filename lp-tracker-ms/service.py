@@ -15,8 +15,8 @@ from leap_client import LeapClient, LeapSession
 from ota_updater import OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfigValidationError
 
-TRACKER_SERVICE_VERSION = "6.4.14"
-TRACKER_SERVICE_VERSION_CODE = 6_004_014
+TRACKER_SERVICE_VERSION = "6.4.15"
+TRACKER_SERVICE_VERSION_CODE = 6_004_015
 WEB_AUTH_COOKIE_NAME = "lp_tracker_session"
 WEB_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 3600
 
@@ -792,7 +792,7 @@ class TrackerService:
             lk_txt = ("L" if it["locked"] == 1 else "U") if it["locked"] is not None else "-"
             ac_txt = ("AC1" if it["ac_on"] == 1 else "AC0") if it["ac_on"] is not None else "-"
             chg_st = it.get("charge_state")
-            chg_txt = f"/C{chg_st}" if (chg_st is not None and int(chg_st) != 0) else ""
+            chg_txt = f"/C{chg_st}" if (chg_st is not None and int(chg_st) not in (0, 5)) else ""
             veh_col = f"{g_txt}/{spd_txt}kmh/v{vs_txt}/{lk_txt}/{ac_txt}{chg_txt}"
             odo_txt = f"{it['mileage_km']:.1f}" if it["mileage_km"] is not None else "--"
             soc_txt = f"{it['soc']:.1f}%" if it["soc"] is not None else "--"

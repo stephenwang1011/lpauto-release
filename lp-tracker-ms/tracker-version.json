@@ -1,23 +1,22 @@
 {
-  "latestVersion": "6.4.14",
-  "latestVersionCode": 6004014,
+  "latestVersion": "6.4.15",
+  "latestVersionCode": 6004015,
   "requiresDockerRebuild": false,
-  "summary": "升级 Web 采集诊断日志全维度可观测性：新增车型/运行时表头、挂 P 挡冷却阻断原因与结单摘要、1258/充电功率/哨兵标注、唤醒触发源及慢请求/Token续期留痕",
+  "summary": "修复通电临时挂 P 挡（如停车场闸机/路口）因行车落锁误触发结单及动能回收状态(1149=5)误判插枪问题",
   "highlights": [
-    "诊断日志可观测性全面升级（零坐标零隐私）：新增车型/库容量/运行时长表头、COOLDOWN_WAIT 未结单原因(hold=...)与结单里程电量摘要、1258电源/充电功率/哨兵状态标注、非定时唤醒源(trig=...)及慢请求耗时/Token续期事件留痕",
-    "保留 v6.4.13 C16/C10 等四叶草架构车型锁车关空调 15~30 秒即刻结单修复（减少每次停车 60 次无效轮询）",
-    "保留官方 1.23.08 请求头对齐（okhttp/4.12.0 + x-subversion 3.26.5-1）、锁车深度休眠阶梯降频与全套公网安全加固"
+    "1. 修复整车高压上电态（1258=1）在闸机/路口临时挂 P 挡时，因行车自动落锁未解且未开空调被提前误结单的问题",
+    "2. 修正充电信号 1149 状态判定，剔除动能回收状态（chargeState=5），防止减速停稳瞬间误触发插枪结单及诊断日志伪造快充标记"
   ],
   "files": {
     "app.py": "f1d6b374dde28c1cd524a762f59abc40d3e91dad4213e15b600de8be3f450af7",
     "bootstrap.py": "452b84b939d9614e61da61692e7ec27152c7809d939810d40794162632a60798",
     "db.py": "e107767b6bc9125683823493fc6a30ac7b7566b4e01e18af11a7b8e015d9cedf",
     "guide.html": "1e850bfc2b17750a122c02c07aec5efdf39e26ffb72ec70a7a62cf9d6f2b4786",
-    "leap_client.py": "5f5447e8abc41e7e3d5dbb82d39ab3aab2a815d3cec6b87d22132cab2755a410",
+    "leap_client.py": "76cb5076131c08c7d9e4ebc1794d29fcb953789cd53ba9c272600cdc8ce89a8a",
     "ota_updater.py": "4c4a105c4ddd71800a2ce6e61d129bad1f78bc20c4cea187c107cfc9f7dc5c34",
-    "poller.py": "ac9d768e0251aec4151a816eca6c321e7e07fb3e1d24c4fd9ae5b560898aa4b7",
+    "poller.py": "214579217b6db3688e25f1e4b608183f9800d743d0715cb0dd77d39ef0cd6f69",
     "requirements.txt": "f4c72b7296154157c461f14c0784910ff8280e78112aebca2c3898c7e36a7a56",
-    "service.py": "280a8d518fa5a531b9d7761c7be615965f149e6cab6b0d85ba20a25bd050f30e",
-    "web_ui.py": "1c876190eb7e888472f890d1e786d18d77547f80b301c1817b30f3a435b19687"
+    "service.py": "f27e44b40a1c1544182640807cca7dabcf0d08485e03929ebd42762d5c23613b",
+    "web_ui.py": "1f41570683dfe3da31637e10bae8a28230cc290afefe3a27f34cc72a8df5bc0f"
   }
 }

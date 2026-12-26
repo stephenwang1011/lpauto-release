@@ -1126,6 +1126,8 @@ class TripSegmentProcessor:
                 valid, dist_m, _, _ = self._valid_for_trip_detailed(last_pt, sample)
                 diag_dist_m = dist_m
                 self._ensure_park_cooldown_resumed(vin, trip_id, active_trip, last_pt, sample, prev_sample)
+                if mileage_moved:
+                    self._clear_parked_cooldown_snapshot(vin)
                 parked_since = self._parked_since_by_vin.get(vin)
                 is_stopped_speed = sample.speed_kmh is None or sample.speed_kmh <= 0.0
                 last_activity_ts = (
@@ -1155,13 +1157,13 @@ class TripSegmentProcessor:
                     not stale_after_restart
                     and explicitly_parked
                     and is_stopped_speed
-                    and last_pt_was_moving
+                    and (last_pt_was_moving or mileage_moved)
                     and last_pt is not None
                     and sample.ts_ms > int(last_pt["ts_ms"])
                 )
                 charging_started_parked = (
                     is_stopped_speed
-                    and sample.charge_state in (1, 2, 4, 5, 6)
+                    and sample.charge_state in (1, 2, 4, 6)
                 )
                 prior_trip_end_soc: Optional[float] = (
                     float(active_trip["end_soc"])
@@ -1199,9 +1201,9 @@ class TripSegmentProcessor:
                     point_recorded = True
 
                 # 结单安全锁（严格对齐手机端 TripReconciliationEngine.isVehiclePoweredOnForCooldown，全系兼容 C16/C10/B10 等 1944 常驻上报 v4/v5 的车型）：
-                # 1. 挂 P 挡 + 车速为 0 + 已下电离车（1944 in 0,3 / 1258==0 / 已闭锁且空调关闭且全车门关闭 / T-Box sts 已休眠冻结 >=90s）立即结单（15~30s 秒出轨迹）；
-                # 2. 车速为 0 + 已进入插枪/充电态（charge_state in 1,2,4,5,6）直接按插枪前电量结单，防止快充倒灌；
-                # 3. 挂 P 挡但整车仍通电（如车内未锁门休息，或锁门开着离车供电吹空调 AC1），保留 1800s（30 分钟）防拆单缓冲期，
+                # 1. 挂 P 挡 + 车速为 0 + 已下电离车（1944 in 0,3 / 1258==0 / 1258!=1 且已闭锁空调关闭全车门关闭 / T-Box sts 已休眠冻结 >=90s）立即结单（15~30s 秒出轨迹）；
+                # 2. 车速为 0 + 已进入外部插枪/充电态（charge_state in 1,2,4,6，剔除 5=动能回收）直接按插枪前电量结单，防止快充倒灌；
+                # 3. 挂 P 挡但整车仍通电（如 1258==1 闸机/路口临时挂 P 挡、车内未锁门休息，或锁门开着离车供电吹空调 AC1），保留 1800s（30 分钟）防拆单缓冲期，
                 #    同时在首次挂 P 挡停稳第 0 秒记录到达快照（时间 + 电量 + 油量），若超时或后续下电锁车未续驶，按第 0 秒快照干净结单。
                 sts_frozen_asleep = (
                     prev_sample is not None
@@ -1211,7 +1213,8 @@ class TripSegmentProcessor:
                     and (sample.received_at_ms - sample.ts_ms) >= 90_000
                 )
                 locked_and_shut_off = (
-                    sample.locked is True
+                    sample.bcm_power_on is not True
+                    and sample.locked is True
                     and sample.ac_on is not True
                     and not sample.open_doors
                 )
@@ -1298,7 +1301,7 @@ class TripSegmentProcessor:
                     if (
                         parked_since is not None
                         and not charging_started_parked
-                        and sample.charge_state not in (1, 2, 4, 5, 6)
+                        and sample.charge_state not in (1, 2, 4, 6)
                         and settled_end_soc is not None
                         and sample.soc is not None
                         and settled_end_soc > sample.soc
@@ -1889,7 +1892,7 @@ class TripSegmentProcessor:
             return
 
         # 驻车态但开始插枪充电 / 预约等待 -> 先结算插枪前的静置掉电（避免整晚开哨兵后次日直接插枪导致掉电账单丢失），再清理基线
-        if sample.charge_state in (1, 2, 4, 5, 6):
+        if sample.charge_state in (1, 2, 4, 6):
             if watch is not None:
                 _accumulate_sentry(watch, max(int(watch["last_ts_ms"]), event_ts), None)
                 _flush_watch(watch, int(watch["last_ts_ms"]), float(watch["last_soc"]))
@@ -2399,9 +2402,7 @@ class BackgroundTrackPoller:
             parts.append(clean_base)
         if sample.bcm_power_on is not None and "bcm=" not in clean_base:
             parts.append("bcm=1" if sample.bcm_power_on else "bcm=0")
-        if sample.charge_state in (1, 2, 4, 5, 6) or (
-            not is_driving and sample.charging_power_kw is not None and sample.charging_power_kw >= 0.3
-        ):
+        if sample.charge_state in (1, 2, 3, 4, 6):
             p_txt = f"{sample.charging_power_kw:.1f}kW" if sample.charging_power_kw is not None else "--kW"
             mode_txt = ",DC" if sample.is_fast_charge is True else (",AC" if sample.is_fast_charge is False else "")
             parts.append(f"chg={sample.charge_state}({p_txt}{mode_txt})")

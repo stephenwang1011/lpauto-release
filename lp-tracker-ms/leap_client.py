@@ -929,9 +929,9 @@ def parse_telemetry(
     is_fast_charge: Optional[bool]
     if dc_fast is True:
         is_fast_charge = True
-    elif ac_slow is True and not (power_kw is not None and power_kw >= 18.0):
+    elif ac_slow is True and not (power_kw is not None and power_kw >= 18.0 and charge_state in (1, 2)):
         is_fast_charge = False
-    elif power_kw is not None and power_kw >= 18.0:
+    elif power_kw is not None and power_kw >= 18.0 and charge_state in (1, 2):
         is_fast_charge = True
     elif power_kw is not None and 0.8 <= power_kw < 18.0 and charge_state in (1, 2):
         is_fast_charge = False
@@ -1003,6 +1003,7 @@ def parse_telemetry(
     has_positive_speed = speed_kmh is not None and speed_kmh > 0.0
     in_driving_gear = gear in DRIVING_GEARS
     is_driving = has_positive_speed or in_driving_gear
+    is_plug_charging = (not is_driving) and (charge_state in (1, 2, 4, 6) or dc_fast is True or ac_slow is True)
 
     return TelemetrySample(
         vin=vin,
@@ -1027,7 +1028,7 @@ def parse_telemetry(
         lr_pressure_kpa=lr_pressure_kpa,
         rr_pressure_kpa=rr_pressure_kpa,
         min_battery_temp_c=min_battery_temp_c,
-        charging_power_kw=round(power_kw, 3) if (power_kw is not None and power_kw >= 0.0) else None,
+        charging_power_kw=round(power_kw, 3) if (is_plug_charging and power_kw is not None and power_kw >= 0.0) else None,
         battery_voltage_v=battery_voltage_v,
         battery_current_a=battery_current_a,
         interior_temp_c=interior_temp_c,

@@ -4505,7 +4505,7 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
         const vsTxt = it.vehicle_state != null ? ("v" + it.vehicle_state) : "-";
         const lkTxt = it.locked === 1 ? "闭锁" : (it.locked === 0 ? "解锁" : "-");
         const acTxt = it.ac_on === 1 ? "空调开" : (it.ac_on === 0 ? "空调关" : "-");
-        const chgPart = (it.charge_state != null && Number(it.charge_state) !== 0) ? (" · C" + it.charge_state) : "";
+        const chgPart = (it.charge_state != null && Number(it.charge_state) !== 0 && Number(it.charge_state) !== 5) ? (" · C" + it.charge_state) : "";
         const vehTxt = gTxt + " · " + spdTxt + " · " + vsTxt + " · " + lkTxt + " · " + acTxt + chgPart;
         let odoTxt = it.mileage_km != null ? (Number(it.mileage_km).toFixed(1) + "km") : "--";
         if (it.soc != null) odoTxt += " / 电" + Number(it.soc).toFixed(1) + "%";
