@@ -1,9 +1,9 @@
 {
-  "versionName": "6.4.16",
-  "versionCode": 6004016,
-  "tagName": "v6.4.16",
-  "publishedAt": "2026-12-27T03:28:54Z",
-  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.4.16/-6.4.16.apk",
-  "sha256": "a6881a55fa08823389f77fd39cdce144cfc8e8acef49cd876b020eb08845001c",
-  "updateDescription": "1. 修复 24 款 C10 纯电等车型因车机上报未初始化燃油哨兵值（1900/1408km）被误识别为增程的问题，升级后首次刷新即自动纠偏并清理桌面小组件与历史行程残留燃油数据\n2. 轨迹服务端同步升级至 v6.4.16：修复停车场闸机临时挂 P 挡因行车落锁被提前断单、剔除动能回收状态（chargeState=5）插枪误判，并全面增强采集诊断日志\n3. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
+  "versionName": "6.4.17",
+  "versionCode": 6004017,
+  "tagName": "v6.4.17",
+  "publishedAt": "2026-12-27T07:07:46Z",
+  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.4.17/-6.4.17.apk",
+  "sha256": "269ef2a26b38cb867c6c122413d035188648553ec807a26247b7fa30c33a254c",
+  "updateDescription": "1. 修复行程中途挂 P 挡通电临停或半路打开 App 时，出发起点地名被中途停靠点覆盖的问题，并自动按云端首点真实坐标校准治愈已受影响的行程地名\n2. 轨迹服务端同步升级至 v6.4.17：修复延迟唤醒借用驻车种子点（SEED_AND_START）时起点逆地理编码取点偏移问题\n3. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
 }
