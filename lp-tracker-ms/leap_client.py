@@ -408,11 +408,105 @@ def _parse_range_km(value: Any, allow_zero: bool = False) -> Optional[float]:
     return round(num, 1)
 
 
+UNINITIALIZED_ZERO_TANK_FUEL_RANGE_SENTINEL_KM = 300.0
+
+
+def _has_uninitialized_fuel_sentinel(signal_map: Dict[str, Any], raw_fuel_soc: Optional[float] = None) -> bool:
+    """对齐 VehicleStatusMapper.hasUninitializedFuelSentinel：
+    拦截无增程器 ECU 的纯电车固件在 3235(fuelSoc)==0 时吐出的 >=300km 未初始化假燃油/综合续航哨兵（如 24 款 C10 纯电 3256=1900, 3259=1408, 3261=1849），
+    同时完全保留真增程油表见底 0% 时的几十公里底油续航（如 71km < 300km）及 0km 空油箱增程。
+    """
+    fsoc = raw_fuel_soc if raw_fuel_soc is not None else _first_valid_soc(signal_map, "3235", "fuelSoc")
+    if fsoc is None or fsoc > 0.0:
+        return False
+
+    def _raw_km(*keys: str) -> Optional[float]:
+        for k in keys:
+            if k in signal_map and signal_map.get(k) is not None:
+                v = _parse_range_km(signal_map.get(k), allow_zero=True)
+                if v is not None:
+                    return v
+        return None
+
+    std_fuel = _raw_km("3256", "fuelRangeStandard")
+    dyn_fuel = _raw_km("3259", "fuelRangeDynamic")
+    if (std_fuel is not None and std_fuel >= UNINITIALIZED_ZERO_TANK_FUEL_RANGE_SENTINEL_KM) or (
+        dyn_fuel is not None and dyn_fuel >= UNINITIALIZED_ZERO_TANK_FUEL_RANGE_SENTINEL_KM
+    ):
+        return True
+
+    std_comb = _raw_km("3258", "combinedRangeStandard")
+    std_elec = _raw_km("3257", "electricRangeStandard", "maxRange")
+    if (
+        std_comb is not None
+        and std_elec is not None
+        and (std_comb - std_elec) >= UNINITIALIZED_ZERO_TANK_FUEL_RANGE_SENTINEL_KM
+    ):
+        return True
+
+    dyn_comb = _raw_km("3261", "combinedRangeDynamic")
+    dyn_elec = _raw_km("3260", "expectedMileage", "2188", "liveRemainingRange")
+    if (
+        dyn_comb is not None
+        and dyn_elec is not None
+        and (dyn_comb - dyn_elec) >= UNINITIALIZED_ZERO_TANK_FUEL_RANGE_SENTINEL_KM
+    ):
+        return True
+    return False
+
+
+def _is_all_zero_long_range_pure_ev_template(
+    signal_map: Dict[str, Any],
+    car_type: str,
+    soc: Optional[float],
+    raw_fuel_soc: Optional[float],
+) -> bool:
+    """对齐 VehicleStatusMapper.hasFuelTelemetrySignals：
+    在已知双动力/纯电车系（C01/C10/C11/C16/B10/T03/S01/B01）下，拦截纯电长续航固件下发的全 0 燃油模板（3235=0 且 3256/3259=0，同时当前纯电 >=360km 或满电 CLTC >=380km）。
+    """
+    if raw_fuel_soc is None or raw_fuel_soc != 0.0:
+        return False
+    car_upper = (car_type or "").strip().upper()
+    if not any(tag in car_upper for tag in ("C01", "C10", "C11", "C16", "B10", "T03", "S01", "B01")):
+        return False
+
+    fuel_vals: List[float] = []
+    for k in ("3256", "fuelRangeStandard", "3259", "fuelRangeDynamic"):
+        if k in signal_map and signal_map.get(k) is not None and str(signal_map.get(k)).strip() not in ("", "--"):
+            v = _parse_range_km(signal_map.get(k), allow_zero=True)
+            if v is None or v > 0.0:
+                return False
+            fuel_vals.append(v)
+    if not fuel_vals:
+        return False
+
+    std_elec = None
+    for k in ("3257", "electricRangeStandard", "maxRange"):
+        if k in signal_map and signal_map.get(k) is not None:
+            std_elec = _parse_range_km(signal_map.get(k), allow_zero=False)
+            if std_elec is not None:
+                break
+    dyn_elec = None
+    for k in ("3260", "expectedMileage", "2188", "liveRemainingRange"):
+        if k in signal_map and signal_map.get(k) is not None:
+            dyn_elec = _parse_range_km(signal_map.get(k), allow_zero=False)
+            if dyn_elec is not None:
+                break
+
+    if max(std_elec or 0.0, dyn_elec or 0.0) >= 360.0:
+        return True
+    if soc is not None and soc >= 15.0 and std_elec is not None and std_elec > 15.0:
+        if round(std_elec / (soc / 100.0)) >= 380:
+            return True
+    return False
+
+
 def _resolve_ranges_km(
     signal_map: Dict[str, Any],
     car_type: str,
     soc: Optional[float],
     fuel_soc: Optional[float],
+    ignore_fuel_sentinel: bool = False,
 ) -> Tuple[Optional[float], Optional[float], Optional[float]]:
     """严格对齐 VehicleStatusMapper：根据 3262(rangeMode) 与车型解析纯电、燃油、综合剩余续航（km）。"""
     allow_zero_elec = soc is not None and soc <= 0.0
@@ -465,6 +559,9 @@ def _resolve_ranges_km(
         )
         if elec_km is None:
             elec_km = _first_km(("2188", "liveRemainingRange"), allow_zero=allow_zero_elec)
+
+    if ignore_fuel_sentinel:
+        return elec_km, None, None
 
     comb_km = _group_km(
         ("3258", "combinedRangeStandard"),
@@ -902,13 +999,20 @@ def parse_telemetry(
         signal_map.get("1944") if signal_map.get("1944") is not None else signal_map.get("vehicleState")
     )
     raw_fuel_soc = _first_valid_soc(signal_map, "3235", "fuelSoc")
-    has_fuel_range_key = any(
+    uninitialized_fuel_sentinel = _has_uninitialized_fuel_sentinel(signal_map, raw_fuel_soc)
+    all_zero_pure_ev_template = _is_all_zero_long_range_pure_ev_template(signal_map, car_type, soc, raw_fuel_soc)
+    ignore_fuel_placeholder = uninitialized_fuel_sentinel or all_zero_pure_ev_template
+    has_fuel_range_key = (not ignore_fuel_placeholder) and any(
         signal_map.get(k) is not None and str(signal_map.get(k)).strip() not in ("", "--")
         for k in ("3256", "fuelRangeStandard", "3259", "fuelRangeDynamic")
     )
     car_upper = (car_type or "").strip().upper()
-    is_explicit_reev_model = ("增程" in car_upper) or ("REV" in car_upper) or ("EREV" in car_upper)
-    if raw_fuel_soc == 0.0 and not has_fuel_range_key and not is_explicit_reev_model:
+    is_explicit_reev_model = ("增程" in car_upper) or bool(
+        re.search(r"(?:^|[^A-Z])(REEV|EREV|REV|PHEV)(?:$|[^A-Z])", car_upper)
+    )
+    if ignore_fuel_placeholder and not is_explicit_reev_model:
+        fuel_soc = None
+    elif raw_fuel_soc == 0.0 and not has_fuel_range_key and not is_explicit_reev_model:
         fuel_soc = None
     else:
         fuel_soc = raw_fuel_soc
@@ -974,7 +1078,11 @@ def parse_telemetry(
         signal_map.get("1186") if signal_map.get("1186") is not None else signal_map.get("batteryThermalRequest")
     )
     remaining_range_km, fuel_range_km, combined_range_km = _resolve_ranges_km(
-        signal_map, car_type=car_type, soc=soc, fuel_soc=fuel_soc
+        signal_map,
+        car_type=car_type,
+        soc=soc,
+        fuel_soc=fuel_soc,
+        ignore_fuel_sentinel=(ignore_fuel_placeholder and not is_explicit_reev_model),
     )
     charge_remain_min = _parse_charge_remain_min(
         signal_map.get("1200") if signal_map.get("1200") is not None else signal_map.get("chargeRemainTime")

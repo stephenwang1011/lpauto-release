@@ -3499,8 +3499,14 @@ class TrackerDatabase:
                 # 若新提交的某项外观/能耗字段为空而旧档案已有值，平滑继承非空字段；
                 # 仅当客户端显式标明 nickname_explicit=True 时才允许用 "" 清空云端已有昵称，防止新手机确认动力类型时误清空车主昵称
                 merged_profile = dict(clean_inc)
+                is_pure_ev_profile = str(merged_profile.get("power_type") or "").strip().lower() == "pure_electric"
+                if is_pure_ev_profile:
+                    merged_profile["fuel_tank_liters"] = None
+                    merged_profile["fuel_price"] = None
                 if stored is not None:
                     for opt_key in ("model_year", "power_type", "model", "color", "battery_capacity_kwh", "fuel_tank_liters", "fuel_price"):
+                        if is_pure_ev_profile and opt_key in ("fuel_tank_liters", "fuel_price"):
+                            continue
                         if not merged_profile.get(opt_key) and stored.get(opt_key):
                             merged_profile[opt_key] = stored[opt_key]
                     if (not merged_profile.get("nickname")) and (not merged_profile.get("nickname_explicit")) and stored.get("nickname"):
@@ -3799,7 +3805,11 @@ class TrackerDatabase:
                             "end_soc": e_soc,
                             "soc_drop": soc_drop,
                             "odometer_km": float(m1) if m1 is not None else (float(m2) if m2 is not None else None),
-                            "has_fuel": prev_t.get("start_fuel_soc") is not None or next_t.get("start_fuel_soc") is not None,
+                            "has_fuel": any(
+                                (t.get(k) or 0) > 0
+                                for t in (prev_t, next_t)
+                                for k in ("start_fuel_soc", "end_fuel_soc")
+                            ),
                         }
                     )
             return candidates

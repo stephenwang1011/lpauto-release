@@ -1,22 +1,22 @@
 {
-  "latestVersion": "6.4.15",
-  "latestVersionCode": 6004015,
+  "latestVersion": "6.4.16",
+  "latestVersionCode": 6004016,
   "requiresDockerRebuild": false,
-  "summary": "修复通电临时挂 P 挡（如停车场闸机/路口）因行车落锁误触发结单及动能回收状态(1149=5)误判插枪问题",
+  "summary": "修复 24 款 C10 纯电等固件上报未初始化燃油哨兵（1900/1408km）及全 0 燃油模板导致云端电池度数误算与油量噪音，同步支持纯电档案残留油箱净化",
   "highlights": [
-    "1. 修复整车高压上电态（1258=1）在闸机/路口临时挂 P 挡时，因行车自动落锁未解且未开空调被提前误结单的问题",
-    "2. 修正充电信号 1149 状态判定，剔除动能回收状态（chargeState=5），防止减速停稳瞬间误触发插枪结单及诊断日志伪造快充标记"
+    "1. 修复 24 款 C10 纯电等固件上报 3235=0 伴随未初始化燃油哨兵（1900/1408km）及全 0 燃油模板导致误记 0% 油量与充电电池容量缩水问题",
+    "2. 优化车型档案云同步与历史驻车掉电回填：纠偏切换为纯电时自动清空云端残留油箱/油价字段，排除 0.0% 假油量行程对电池度数估算的干扰"
   ],
   "files": {
     "app.py": "f1d6b374dde28c1cd524a762f59abc40d3e91dad4213e15b600de8be3f450af7",
     "bootstrap.py": "452b84b939d9614e61da61692e7ec27152c7809d939810d40794162632a60798",
-    "db.py": "e107767b6bc9125683823493fc6a30ac7b7566b4e01e18af11a7b8e015d9cedf",
+    "db.py": "9b2bdc1dac9c0593307b48608c59408aba5741b0f890e26d06a943af49f0cdd7",
     "guide.html": "1e850bfc2b17750a122c02c07aec5efdf39e26ffb72ec70a7a62cf9d6f2b4786",
-    "leap_client.py": "76cb5076131c08c7d9e4ebc1794d29fcb953789cd53ba9c272600cdc8ce89a8a",
+    "leap_client.py": "7532a909769390cbf0f48bd08abd3cb6754d8da2a383605ae7995fadd6f41678",
     "ota_updater.py": "4c4a105c4ddd71800a2ce6e61d129bad1f78bc20c4cea187c107cfc9f7dc5c34",
     "poller.py": "214579217b6db3688e25f1e4b608183f9800d743d0715cb0dd77d39ef0cd6f69",
     "requirements.txt": "f4c72b7296154157c461f14c0784910ff8280e78112aebca2c3898c7e36a7a56",
-    "service.py": "f27e44b40a1c1544182640807cca7dabcf0d08485e03929ebd42762d5c23613b",
+    "service.py": "b86ec52227d6fca2d1feb2bdfb0cc878aa6727ac48518e6eb547d5e6194eb49d",
     "web_ui.py": "1f41570683dfe3da31637e10bae8a28230cc290afefe3a27f34cc72a8df5bc0f"
   }
 }
