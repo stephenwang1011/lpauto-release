@@ -2731,14 +2731,32 @@ class BackgroundTrackPoller:
     ) -> None:
         """可选 AMAP_WEB_KEY 环境变量支持：仅在配置了 Key 且坐标跳出 80m 内存缓存时轻量解析短地名（默认不触发外网请求）。"""
         amap_key = os.getenv("AMAP_WEB_KEY", "").strip()
-        if not amap_key or sample.lat is None or sample.lon is None:
+        if not amap_key:
             return
-        cached = self._lookup_cached_poi(sample.lat, sample.lon, radius_km=0.08)
+        target_lat = sample.lat
+        target_lon = sample.lon
+        target_field: Optional[str] = None
+        if trip_id and action_name in ("trip_started", "trip_completed"):
+            target_field = "start_location" if action_name == "trip_started" else "end_location"
+            try:
+                trip_row = self.db.get_trip_by_id(int(trip_id))
+            except Exception:
+                trip_row = None
+            if isinstance(trip_row, dict):
+                if str(trip_row.get(target_field) or "").strip():
+                    return
+                lat_key = "start_lat" if action_name == "trip_started" else "end_lat"
+                lon_key = "start_lon" if action_name == "trip_started" else "end_lon"
+                if trip_row.get(lat_key) is not None and trip_row.get(lon_key) is not None:
+                    target_lat = float(trip_row[lat_key])
+                    target_lon = float(trip_row[lon_key])
+        if target_lat is None or target_lon is None:
+            return
+        cached = self._lookup_cached_poi(target_lat, target_lon, radius_km=0.08)
         if cached:
-            if trip_id and action_name in ("trip_started", "trip_completed"):
-                field = "start_location" if action_name == "trip_started" else "end_location"
+            if trip_id and target_field:
                 try:
-                    self.db.update_trip_locations(sample.vin, [{"trip_id": int(trip_id), field: cached, "overwrite": False}])
+                    self.db.update_trip_locations(sample.vin, [{"trip_id": int(trip_id), target_field: cached, "overwrite": False}])
                 except Exception:
                     pass
             return
@@ -2750,7 +2768,7 @@ class BackgroundTrackPoller:
                 "https://restapi.amap.com/v3/geocode/regeo",
                 params={
                     "key": amap_key,
-                    "location": f"{sample.lon:.6f},{sample.lat:.6f}",
+                    "location": f"{target_lon:.6f},{target_lat:.6f}",
                     "extensions": "all",
                 },
                 timeout=3.2,
@@ -2767,12 +2785,11 @@ class BackgroundTrackPoller:
             if not short_name:
                 return
             with self._geo_lock:
-                self._geo_cache.append((sample.lat, sample.lon, short_name))
+                self._geo_cache.append((target_lat, target_lon, short_name))
                 if len(self._geo_cache) > 128:
                     self._geo_cache = self._geo_cache[-128:]
-            if trip_id and action_name in ("trip_started", "trip_completed"):
-                field = "start_location" if action_name == "trip_started" else "end_location"
-                self.db.update_trip_locations(sample.vin, [{"trip_id": int(trip_id), field: short_name, "overwrite": False}])
+            if trip_id and target_field:
+                self.db.update_trip_locations(sample.vin, [{"trip_id": int(trip_id), target_field: short_name, "overwrite": False}])
         except Exception:
             pass
 

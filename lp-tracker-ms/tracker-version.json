@@ -1,11 +1,11 @@
 {
-  "latestVersion": "6.4.16",
-  "latestVersionCode": 6004016,
+  "latestVersion": "6.4.17",
+  "latestVersionCode": 6004017,
   "requiresDockerRebuild": false,
-  "summary": "修复 24 款 C10 纯电等固件上报未初始化燃油哨兵（1900/1408km）及全 0 燃油模板导致云端电池度数误算与油量噪音，同步支持纯电档案残留油箱净化",
+  "summary": "修复延迟唤醒借用驻车种子点（SEED_AND_START）及驻车冷却期结单时，高德逆地理编码未使用已锚定真实首尾坐标的问题",
   "highlights": [
-    "1. 修复 24 款 C10 纯电等固件上报 3235=0 伴随未初始化燃油哨兵（1900/1408km）及全 0 燃油模板导致误记 0% 油量与充电电池容量缩水问题",
-    "2. 优化车型档案云同步与历史驻车掉电回填：纠偏切换为纯电时自动清空云端残留油箱/油价字段，排除 0.0% 假油量行程对电池度数估算的干扰"
+    "1. 修复延迟唤醒借用驻车种子点（SEED_AND_START）建单时，起点高德逆地理编码误用驶离后实时采样坐标而非真实驻车种子坐标的问题",
+    "2. 修复驻车冷却期结单时，终点高德逆地理编码严格锁定已落库真实停稳坐标，消除静态漂移干扰"
   ],
   "files": {
     "app.py": "f1d6b374dde28c1cd524a762f59abc40d3e91dad4213e15b600de8be3f450af7",
@@ -14,9 +14,9 @@
     "guide.html": "1e850bfc2b17750a122c02c07aec5efdf39e26ffb72ec70a7a62cf9d6f2b4786",
     "leap_client.py": "7532a909769390cbf0f48bd08abd3cb6754d8da2a383605ae7995fadd6f41678",
     "ota_updater.py": "4c4a105c4ddd71800a2ce6e61d129bad1f78bc20c4cea187c107cfc9f7dc5c34",
-    "poller.py": "214579217b6db3688e25f1e4b608183f9800d743d0715cb0dd77d39ef0cd6f69",
+    "poller.py": "63dedb0eae4ece1ca2e5284ff63cd53a5e00643ba3813497d05e51ae467d3956",
     "requirements.txt": "f4c72b7296154157c461f14c0784910ff8280e78112aebca2c3898c7e36a7a56",
-    "service.py": "b86ec52227d6fca2d1feb2bdfb0cc878aa6727ac48518e6eb547d5e6194eb49d",
+    "service.py": "2498cf7c160f0c7ca214c2dd0d55b33f5cf5da5f9ee1b575795bc9c14efc735f",
     "web_ui.py": "1f41570683dfe3da31637e10bae8a28230cc290afefe3a27f34cc72a8df5bc0f"
   }
 }
