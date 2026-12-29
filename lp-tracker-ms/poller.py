@@ -570,7 +570,15 @@ class TripSegmentProcessor:
                 or sample.mileage_km is None
                 or abs(sample.mileage_km - trip_end_odo) < 0.2
             )
-            if same_odo and pt_gear in {"P", "PARK", "P挡", "0"} and pt_speed <= 0.0 and pt_ts > 0:
+            pt_is_legacy_neutral_park = (
+                pt_gear in {"N", "N挡", "NEUTRAL", "空挡", "2"}
+                and sample.parking_brake is True
+                and (
+                    sample.bcm_power_on is False
+                    or (sample.bcm_power_on is not True and sample.vehicle_state in (0, 3))
+                )
+            )
+            if same_odo and (pt_gear in {"P", "PARK", "P挡", "0"} or pt_is_legacy_neutral_park) and pt_speed <= 0.0 and pt_ts > 0:
                 if 0 <= (sample.received_at_ms - pt_ts) <= max_window_ms:
                     self._parked_since_by_vin[vin] = pt_ts
                     self._parked_end_ts_by_vin[vin] = pt_ts
@@ -909,7 +917,18 @@ class TripSegmentProcessor:
             and sample.mileage_km is not None
             and (sample.mileage_km - prev_sample.mileage_km) >= 0.1
         )
-        explicitly_parked = (not sample.is_driving) and (sample.gear in {"P", "PARK", "P挡", "0"})
+        # 老平台 22 款 C01/C11 锁车熄火兼容：必须同时满足 N 挡 + 静止 + 电子手刹明确拉起 (1480==1) + 明确上报下电休眠 (1258==0 或 1944 in 0,3)，
+        # 严格确保新款四叶草车型通电等红灯推 N 挡 + AutoHold/拉手刹 (1258==1) 或残缺帧 (1944==5) 100% 不受影响
+        legacy_neutral_parked = (
+            (not sample.is_driving)
+            and (sample.gear in {"N", "N挡", "NEUTRAL", "空挡", "2"})
+            and (sample.parking_brake is True)
+            and (
+                sample.bcm_power_on is False
+                or (sample.bcm_power_on is not True and sample.vehicle_state in (0, 3))
+            )
+        )
+        explicitly_parked = ((not sample.is_driving) and (sample.gear in {"P", "PARK", "P挡", "0"})) or legacy_neutral_parked
         effective_driving = sample.is_driving or (mileage_moved and not explicitly_parked)
 
         point_recorded = False

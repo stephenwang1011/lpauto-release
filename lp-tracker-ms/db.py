@@ -237,11 +237,13 @@ POSTGRES_DDL = [
         settled_driven_km DOUBLE PRECISION,
         is_in_progress INTEGER NOT NULL DEFAULT 0,
         energy_slices_json TEXT,
+        manual_override_ms BIGINT NOT NULL DEFAULT 0,
         updated_at_ms BIGINT NOT NULL
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_charge_cycles_vin_start ON charge_cycles (vin, start_time_ms DESC)",
     "ALTER TABLE charge_cycles ADD COLUMN IF NOT EXISTS energy_slices_json TEXT",
+    "ALTER TABLE charge_cycles ADD COLUMN IF NOT EXISTS manual_override_ms BIGINT NOT NULL DEFAULT 0",
     """
     CREATE TABLE IF NOT EXISTS charge_anchors (
         vin TEXT PRIMARY KEY,
@@ -253,9 +255,11 @@ POSTGRES_DDL = [
         charged_energy_kwh DOUBLE PRECISION,
         is_approximate INTEGER NOT NULL DEFAULT 0,
         is_in_progress INTEGER NOT NULL DEFAULT 0,
+        manual_override_ms BIGINT NOT NULL DEFAULT 0,
         updated_at_ms BIGINT NOT NULL
     )
     """,
+    "ALTER TABLE charge_anchors ADD COLUMN IF NOT EXISTS manual_override_ms BIGINT NOT NULL DEFAULT 0",
     """
     CREATE TABLE IF NOT EXISTS charge_price_configs (
         vin TEXT PRIMARY KEY,
@@ -427,6 +431,7 @@ SQLITE_DDL = [
         settled_driven_km REAL,
         is_in_progress INTEGER NOT NULL DEFAULT 0,
         energy_slices_json TEXT,
+        manual_override_ms INTEGER NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL
     )
     """,
@@ -442,6 +447,7 @@ SQLITE_DDL = [
         charged_energy_kwh REAL,
         is_approximate INTEGER NOT NULL DEFAULT 0,
         is_in_progress INTEGER NOT NULL DEFAULT 0,
+        manual_override_ms INTEGER NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL
     )
     """,
@@ -771,6 +777,12 @@ class TrackerDatabase:
                 charge_cols = {row["name"] for row in cur.fetchall()}
                 if "energy_slices_json" not in charge_cols:
                     cur.execute("ALTER TABLE charge_cycles ADD COLUMN energy_slices_json TEXT")
+                if "manual_override_ms" not in charge_cols:
+                    cur.execute("ALTER TABLE charge_cycles ADD COLUMN manual_override_ms INTEGER NOT NULL DEFAULT 0")
+                cur.execute("PRAGMA table_info(charge_anchors)")
+                anchor_cols = {row["name"] for row in cur.fetchall()}
+                if "manual_override_ms" not in anchor_cols:
+                    cur.execute("ALTER TABLE charge_anchors ADD COLUMN manual_override_ms INTEGER NOT NULL DEFAULT 0")
                 cur.execute("PRAGMA table_info(track_points)")
                 pt_cols = {row["name"] for row in cur.fetchall()}
                 if "voltage_v" not in pt_cols:
@@ -2611,6 +2623,11 @@ class TrackerDatabase:
         )
         raw_slices = raw.get("energy_slices") if raw.get("energy_slices") is not None else raw.get("energySlices")
         clean_slices = cls._sanitize_energy_slices(raw_slices)
+        raw_manual = raw.get("manual_override_ms") if raw.get("manual_override_ms") is not None else raw.get("manualAnchorUpdatedAtMs", 0)
+        try:
+            manual_ms = int(raw_manual or 0)
+        except (TypeError, ValueError):
+            manual_ms = 0
         return {
             "start_time_ms": start_ms,
             "end_time_ms": end_ms,
@@ -2624,6 +2641,7 @@ class TrackerDatabase:
             "settled_driven_km": round(settled_km, 1) if (settled_km is not None and settled_km >= 0.5) else None,
             "is_in_progress": bool(int(in_prog_raw) if isinstance(in_prog_raw, (int, float)) else in_prog_raw),
             "energy_slices": clean_slices,
+            "manual_override_ms": manual_ms,
         }
 
     @classmethod
@@ -2667,6 +2685,12 @@ class TrackerDatabase:
             if raw.get("is_in_progress") is not None
             else raw.get("isChargingInProgress", False)
         )
+        raw_manual = raw.get("manual_override_ms") if raw.get("manual_override_ms") is not None else raw.get("manualOverrideAtEpochMs", 0)
+        try:
+            manual_ms = int(raw_manual or 0)
+        except (TypeError, ValueError):
+            manual_ms = 0
+        is_approx = False if manual_ms > 0 else bool(int(approx_raw) if isinstance(approx_raw, (int, float)) else approx_raw)
         return {
             "vin": vin,
             "anchor_mileage_km": round(odo, 1),
@@ -2675,8 +2699,9 @@ class TrackerDatabase:
             "start_soc": round(start_soc, 1) if start_soc is not None else None,
             "charged_to_soc": round(end_soc, 1) if end_soc is not None else None,
             "charged_energy_kwh": round(energy, 2) if energy is not None else None,
-            "is_approximate": bool(int(approx_raw) if isinstance(approx_raw, (int, float)) else approx_raw),
+            "is_approximate": is_approx,
             "is_in_progress": bool(int(in_prog_raw) if isinstance(in_prog_raw, (int, float)) else in_prog_raw),
+            "manual_override_ms": manual_ms,
         }
 
     @classmethod
@@ -2843,17 +2868,27 @@ class TrackerDatabase:
 
         old_odo = old.get("anchor_odometer_km")
         inc_odo = inc.get("anchor_odometer_km")
-        if old_odo is not None and inc_odo is not None:
-            if abs(float(old_odo) - float(inc_odo)) <= 0.5:
-                anchor_odo: Optional[float] = max(float(old_odo), float(inc_odo))
-            elif inc_exact and not old_exact:
-                anchor_odo = float(inc_odo)
-            elif old_exact and not inc_exact:
-                anchor_odo = float(old_odo)
+        old_manual = int(old.get("manual_override_ms") or 0)
+        inc_manual = int(inc.get("manual_override_ms") or 0)
+        winning_manual = inc_manual if abs(inc_manual) >= abs(old_manual) else old_manual
+        eff_old_odo = None if (winning_manual < 0 and old_manual > 0) else old_odo
+        eff_inc_odo = None if (winning_manual < 0 and inc_manual > 0) else inc_odo
+        if winning_manual > 0:
+            if abs(inc_manual) >= abs(old_manual):
+                anchor_odo: Optional[float] = float(inc_odo) if inc_odo is not None else (float(old_odo) if old_odo is not None else None)
             else:
-                anchor_odo = float(inc_odo) if int(inc["end_time_ms"]) >= int(old["end_time_ms"]) else float(old_odo)
+                anchor_odo = float(old_odo) if old_odo is not None else (float(inc_odo) if inc_odo is not None else None)
+        elif eff_old_odo is not None and eff_inc_odo is not None:
+            if abs(float(eff_old_odo) - float(eff_inc_odo)) <= 0.5:
+                anchor_odo = max(float(eff_old_odo), float(eff_inc_odo))
+            elif inc_exact and not old_exact:
+                anchor_odo = float(eff_inc_odo)
+            elif old_exact and not inc_exact:
+                anchor_odo = float(eff_old_odo)
+            else:
+                anchor_odo = float(eff_inc_odo) if int(inc["end_time_ms"]) >= int(old["end_time_ms"]) else float(eff_old_odo)
         else:
-            anchor_odo = float(inc_odo) if inc_odo is not None else (float(old_odo) if old_odo is not None else None)
+            anchor_odo = float(eff_inc_odo) if eff_inc_odo is not None else (float(eff_old_odo) if eff_old_odo is not None else None)
 
         old_s, old_e, old_soc_est = old.get("start_soc"), old.get("end_soc"), bool(old.get("soc_estimated", False))
         inc_s, inc_e, inc_soc_est = inc.get("start_soc"), inc.get("end_soc"), bool(inc.get("soc_estimated", False))
@@ -2909,6 +2944,7 @@ class TrackerDatabase:
             "settled_driven_km": round(float(settled_km), 1) if (settled_km is not None and float(settled_km) >= 0.5) else None,
             "is_in_progress": is_in_progress,
             "energy_slices": merged_slices,
+            "manual_override_ms": winning_manual,
         }
 
     @staticmethod
@@ -2924,6 +2960,39 @@ class TrackerDatabase:
         inc_odo = float(inc["anchor_mileage_km"])
         old_end = int(old["charge_end_ms"])
         inc_end = int(inc["charge_end_ms"])
+        old_manual = int(old.get("manual_override_ms") or 0)
+        inc_manual = int(inc.get("manual_override_ms") or 0)
+
+        if abs(old_end - inc_end) <= 6 * 3_600_000 and (old_manual != 0 or inc_manual != 0):
+            inc_newer_manual = abs(inc_manual) >= abs(old_manual)
+            win_manual = inc_manual if inc_newer_manual else old_manual
+            if win_manual > 0:
+                winner = dict(inc if inc_newer_manual else old)
+                other = old if inc_newer_manual else inc
+                s_ts_cands = [int(v) for v in (old.get("charge_start_ms"), inc.get("charge_start_ms")) if v is not None and int(v) > 0]
+                winner["charge_start_ms"] = min(s_ts_cands) if s_ts_cands else None
+                winner["charge_end_ms"] = max(old_end, inc_end)
+                winner["start_soc"] = winner.get("start_soc") if winner.get("start_soc") is not None else other.get("start_soc")
+                winner["charged_to_soc"] = winner.get("charged_to_soc") if winner.get("charged_to_soc") is not None else other.get("charged_to_soc")
+                winner["charged_energy_kwh"] = winner.get("charged_energy_kwh") if winner.get("charged_energy_kwh") is not None else other.get("charged_energy_kwh")
+                winner["is_approximate"] = False
+                winner["manual_override_ms"] = win_manual
+                return winner
+            else:
+                if old_manual <= 0 and inc_manual > 0:
+                    chosen = dict(old)
+                elif inc_manual <= 0 and old_manual > 0:
+                    chosen = dict(inc)
+                elif (not inc_approx) and old_approx:
+                    chosen = dict(inc)
+                elif (not old_approx) and inc_approx:
+                    chosen = dict(old)
+                elif inc_approx and old_approx:
+                    chosen = dict(inc if inc_odo < old_odo else old)
+                else:
+                    chosen = dict(inc if inc_end >= old_end else old)
+                chosen["manual_override_ms"] = win_manual
+                return chosen
 
         same_spot = abs(old_odo - inc_odo) <= 0.5 and abs(old_end - inc_end) <= 12 * 3_600_000
         if same_spot:
@@ -2956,7 +3025,7 @@ class TrackerDatabase:
 
             return {
                 "vin": old["vin"],
-                "anchor_mileage_km": round(max(old_odo, inc_odo), 1),
+                "anchor_mileage_km": round(min(old_odo, inc_odo) if (old_approx and inc_approx) else max(old_odo, inc_odo), 1),
                 "charge_start_ms": min(s_ts_candidates) if s_ts_candidates else None,
                 "charge_end_ms": max(old_end, inc_end),
                 "start_soc": round(float(s_soc), 1) if s_soc is not None else None,
@@ -2975,6 +3044,13 @@ class TrackerDatabase:
             if old_end > inc_end + 30 * 60_000 and old_odo > inc_odo + 0.5:
                 return old
             return inc
+        if old_approx and inc_approx and abs(inc_end - old_end) <= 6 * 3_600_000:
+            base = dict(inc if inc_odo < old_odo else old)
+            s_ts_candidates = [int(v) for v in (old.get("charge_start_ms"), inc.get("charge_start_ms")) if v is not None and int(v) > 0]
+            base["charge_start_ms"] = min(s_ts_candidates) if s_ts_candidates else None
+            base["charge_end_ms"] = max(old_end, inc_end)
+            base["charged_energy_kwh"] = inc.get("charged_energy_kwh") if inc.get("charged_energy_kwh") is not None else old.get("charged_energy_kwh")
+            return base
         if inc_odo > old_odo + 0.5 or inc_end > old_end + 15 * 60_000:
             return inc
         return old
@@ -3002,6 +3078,7 @@ class TrackerDatabase:
             "settled_driven_km": float(d["settled_driven_km"]) if d.get("settled_driven_km") is not None else None,
             "is_in_progress": bool(d.get("is_in_progress", 0)),
             "energy_slices": parsed_slices,
+            "manual_override_ms": int(d.get("manual_override_ms") or 0),
         }
 
     @staticmethod
@@ -3017,6 +3094,7 @@ class TrackerDatabase:
             "charged_energy_kwh": float(d["charged_energy_kwh"]) if d.get("charged_energy_kwh") is not None else None,
             "is_approximate": bool(d.get("is_approximate", 0)),
             "is_in_progress": bool(d.get("is_in_progress", 0)),
+            "manual_override_ms": int(d.get("manual_override_ms") or 0),
         }
 
     def get_charge_ledger(self, vin: str, max_cycles: int = 2000) -> Dict[str, Any]:
@@ -3168,8 +3246,8 @@ class TrackerDatabase:
                                 vin, start_time_ms, end_time_ms, is_fast_charge,
                                 energy_kwh, energy_estimated, start_soc, end_soc,
                                 soc_estimated, anchor_odometer_km, settled_driven_km,
-                                is_in_progress, energy_slices_json, updated_at_ms
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                is_in_progress, energy_slices_json, manual_override_ms, updated_at_ms
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                             """
                         ),
                         (
@@ -3186,38 +3264,52 @@ class TrackerDatabase:
                             item.get("settled_driven_km"),
                             1 if item.get("is_in_progress") else 0,
                             json.dumps(item["energy_slices"], separators=(",", ":")) if item.get("energy_slices") else None,
+                            int(item.get("manual_override_ms") or 0),
                             ts_now,
                         ),
                     )
 
             merged_anchor = self._merge_charge_anchor(stored_anchor, clean_anchor)
-            effective_latest = next(
-                (c for c in reversed(working) if float(c.get("energy_kwh") or 0.0) >= 1.5 and c.get("anchor_odometer_km") is not None),
+            top_effective = next(
+                (c for c in reversed(working) if float(c.get("energy_kwh") or 0.0) >= 1.5),
                 None,
             )
-            if effective_latest is not None:
-                derived_anchor = {
-                    "vin": clean_vin,
-                    "anchor_mileage_km": float(effective_latest["anchor_odometer_km"]),
-                    "charge_start_ms": int(effective_latest["start_time_ms"]),
-                    "charge_end_ms": int(effective_latest["end_time_ms"]),
-                    "start_soc": effective_latest.get("start_soc"),
-                    "charged_to_soc": effective_latest.get("end_soc"),
-                    "charged_energy_kwh": float(effective_latest["energy_kwh"]),
-                    "is_approximate": False,
-                    "is_in_progress": bool(effective_latest.get("is_in_progress", False)),
-                }
-                merged_anchor = self._merge_charge_anchor(merged_anchor, derived_anchor)
+            if top_effective is not None:
+                top_manual_ms = int(top_effective.get("manual_override_ms") or 0)
+                if top_effective.get("anchor_odometer_km") is not None:
+                    derived_anchor = {
+                        "vin": clean_vin,
+                        "anchor_mileage_km": float(top_effective["anchor_odometer_km"]),
+                        "charge_start_ms": int(top_effective["start_time_ms"]),
+                        "charge_end_ms": int(top_effective["end_time_ms"]),
+                        "start_soc": top_effective.get("start_soc"),
+                        "charged_to_soc": top_effective.get("end_soc"),
+                        "charged_energy_kwh": float(top_effective["energy_kwh"]),
+                        "is_approximate": False,
+                        "is_in_progress": bool(top_effective.get("is_in_progress", False)),
+                        "manual_override_ms": top_manual_ms,
+                    }
+                    merged_anchor = self._merge_charge_anchor(merged_anchor, derived_anchor)
+                elif (
+                    top_manual_ms < 0
+                    and merged_anchor is not None
+                    and int(merged_anchor.get("manual_override_ms") or 0) > 0
+                    and abs(top_manual_ms) >= abs(int(merged_anchor.get("manual_override_ms") or 0))
+                    and abs(int(merged_anchor["charge_end_ms"]) - int(top_effective["end_time_ms"])) <= 6 * 3_600_000
+                ):
+                    merged_anchor = None
 
-            if merged_anchor is not None and merged_anchor != stored_anchor:
+            if merged_anchor is None and stored_anchor is not None:
+                cur.execute(self._sql("DELETE FROM charge_anchors WHERE vin = %s"), (clean_vin,))
+            elif merged_anchor is not None and merged_anchor != stored_anchor:
                 cur.execute(
                     self._sql(
                         """
                         INSERT INTO charge_anchors (
                             vin, anchor_mileage_km, charge_start_ms, charge_end_ms,
                             start_soc, charged_to_soc, charged_energy_kwh,
-                            is_approximate, is_in_progress, updated_at_ms
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            is_approximate, is_in_progress, manual_override_ms, updated_at_ms
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (vin) DO UPDATE SET
                             anchor_mileage_km = EXCLUDED.anchor_mileage_km,
                             charge_start_ms = EXCLUDED.charge_start_ms,
@@ -3227,6 +3319,7 @@ class TrackerDatabase:
                             charged_energy_kwh = EXCLUDED.charged_energy_kwh,
                             is_approximate = EXCLUDED.is_approximate,
                             is_in_progress = EXCLUDED.is_in_progress,
+                            manual_override_ms = EXCLUDED.manual_override_ms,
                             updated_at_ms = EXCLUDED.updated_at_ms
                         """
                     ),
@@ -3240,6 +3333,7 @@ class TrackerDatabase:
                         merged_anchor.get("charged_energy_kwh"),
                         1 if merged_anchor.get("is_approximate") else 0,
                         1 if merged_anchor.get("is_in_progress") else 0,
+                        int(merged_anchor.get("manual_override_ms") or 0),
                         ts_now,
                     ),
                 )

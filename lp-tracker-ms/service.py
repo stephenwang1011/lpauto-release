@@ -22,8 +22,8 @@ from mirror_sync import (
 from ota_updater import OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfigValidationError
 
-TRACKER_SERVICE_VERSION = "6.4.20"
-TRACKER_SERVICE_VERSION_CODE = 6_004_020
+TRACKER_SERVICE_VERSION = "6.4.21"
+TRACKER_SERVICE_VERSION_CODE = 6_004_021
 WEB_AUTH_COOKIE_NAME = "lp_tracker_session"
 WEB_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 3600
 
