@@ -2,8 +2,8 @@
   "versionName": "6.5.0",
   "versionCode": 6005000,
   "tagName": "v6.5.0",
-  "publishedAt": "2026-12-29T07:36:49Z",
+  "publishedAt": "2026-12-29T08:39:28Z",
   "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.5.0/-6.5.0.apk",
-  "sha256": "c40350754c54d4b482216ad21a5333a832ff02cf8ed33c2ca6db5ed2585eae0c",
+  "sha256": "43761162bebc41ea257924ff98d05b9f6dd9884157bf109c32eeaab58700e6b2",
   "updateDescription": "1. 修复 2022 款 C01 等老平台车型锁车 N 挡行程驻车结算及充后里程越开越少的问题，新增近 7 日收盘总里程自动校准\n2. 充后里程「本次充电后 · 使用中」支持手动校准已行驶公里数与恢复自动计算，并支持多端云同步与下次充电自动封账\n3. 优化动力模式手动切换重算逻辑，并同步升级云端轨迹采集服务至 v6.4.21\n4. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
 }
