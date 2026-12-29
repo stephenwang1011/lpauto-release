@@ -1,23 +1,23 @@
 {
-  "latestVersion": "6.4.18",
-  "latestVersionCode": 6004018,
+  "latestVersion": "6.4.19",
+  "latestVersionCode": 6004019,
   "requiresDockerRebuild": false,
-  "summary": "新增可选跨云主从镜像加速架构（默认关闭不影响单机/NAS部署），支持海外主采集写库与国内本地 SQLite 毫秒级镜像及控制透传",
+  "summary": "新增可选跨云主从反向隧道加速架构（默认关闭不影响单机/NAS部署），支持海外主采集主动穿透同步至国内本地 SQLite 与亚秒级反向控制透传",
   "highlights": [
     "1. 新增可选隐藏环境变量跨云主从模式（UPSTREAM_URL / MIRROR_PUSH_URL），默认单机/NAS模式零影响",
-    "2. 镜像节点自动关闭本地轮询根治机房 405，保留权威行程 ID 增量同步至本地 SQLite 并透明转发凭据与写操作"
+    "2. 支持海外主节点向国内镜像主动建立反向指令与增量同步通道，免除国内机房出站访问海外阻塞，彻底告别机房 405"
   ],
   "files": {
-    "app.py": "90561b21c699b1c8e3d58c39c8436320c2f2473c85b2aedad893ac0e1d521b4e",
+    "app.py": "c026d1ada01302d3ee2d4db26020cc8068202d12895528ef8f70ae2937d4132e",
     "bootstrap.py": "452b84b939d9614e61da61692e7ec27152c7809d939810d40794162632a60798",
     "db.py": "aa7c70396c4b22c93b72aacf413f171c7948bb98160dd2d7861a34980a31897f",
     "guide.html": "1e850bfc2b17750a122c02c07aec5efdf39e26ffb72ec70a7a62cf9d6f2b4786",
     "leap_client.py": "7532a909769390cbf0f48bd08abd3cb6754d8da2a383605ae7995fadd6f41678",
-    "mirror_sync.py": "330242577e268e60a5484b7e8fb67ae660526d964c3a2e6e83cd51b72a19cfda",
+    "mirror_sync.py": "374b16eaaf333180b8fea6f1cfc2aa62bb551c1a6d5099aebd889811e0767d78",
     "ota_updater.py": "b9a904ae67f7cedd1e2b7a783c74fcbcd9dc19df6713173e464e17a0b524da4c",
     "poller.py": "fde8cede6ebec2c2b80532892231b6dcde73836b66585a7d2d6cad33ebce1db5",
     "requirements.txt": "f4c72b7296154157c461f14c0784910ff8280e78112aebca2c3898c7e36a7a56",
-    "service.py": "b8a36a8b982ed206a1f0f641d535706d8b6822db39a3898bab4b102b7cc8faaa",
+    "service.py": "a1cb12fd90b8aefd9c3848b606d983332f92b1f071b8568fdac7b503979fc1f2",
     "web_ui.py": "62653e0436b9690a226de5eb3173962c02f9253d0b33d48ff0f2e2faab240bc3"
   }
 }

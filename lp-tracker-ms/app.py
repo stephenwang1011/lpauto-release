@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from http.cookies import SimpleCookie
+import asyncio
 import inspect
 import json
 import logging
@@ -19,6 +20,7 @@ import os
 from pathlib import Path
 import signal
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 os.environ["GRADIO_SSR_MODE"] = "False"
@@ -233,7 +235,7 @@ class _SecurityAndBodyLimitMiddleware:
         path = str(scope.get("path") or "")
         max_bytes = (
             MAX_ARCHIVE_IMPORT_BODY_BYTES
-            if path.endswith(("/api/backup/import-trips", "/api/mirror/push"))
+            if path.endswith(("/api/backup/import-trips", "/api/mirror/push", "/api/mirror/tunnel"))
             else MAX_DEFAULT_REQUEST_BODY_BYTES
         )
 
@@ -723,6 +725,29 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
             return service.handle_mirror_sync_session(payload)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mirror/tunnel", dependencies=[Depends(require_secret)])
+    async def api_mirror_tunnel(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if service.mirror_manager is None:
+            raise HTTPException(status_code=409, detail="target_not_in_mirror_mode")
+        body = payload if isinstance(payload, dict) else {}
+        try:
+            wait_sec = float(body.get("wait_sec") if body.get("wait_sec") is not None else 15.0)
+        except (TypeError, ValueError):
+            wait_sec = 15.0
+        wait_sec = max(0.0, min(wait_sec, 20.0))
+
+        first_check = await asyncio.to_thread(service.mirror_manager.process_tunnel_acks_and_poll_work, body)
+        if first_check.get("has_work") or wait_sec <= 0.0:
+            return first_check
+
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.12)
+            polled = await asyncio.to_thread(service.mirror_manager.collect_pending_tunnel_work)
+            if polled.get("has_work"):
+                return polled
+        return {"ok": True, "has_work": False}
 
     @app.get("/api/sync/bootstrap", dependencies=[Depends(require_secret)])
     def api_get_sync_bootstrap(

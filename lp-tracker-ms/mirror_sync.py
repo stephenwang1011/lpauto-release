@@ -330,16 +330,25 @@ class CollectorPushDispatcher:
         config: MirrorRoleConfig,
         runtime_snapshot_fn: Callable[[], Dict[str, Any]],
         http_session: Optional[requests.Session] = None,
+        local_command_handler: Optional[Callable[[Dict[str, Any]], Tuple[int, Dict[str, Any], str]]] = None,
+        local_outbox_handler: Optional[Callable[[str, Dict[str, Any]], None]] = None,
+        local_seed_handler: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> None:
         self.db = db
         self.config = config
         self._runtime_snapshot_fn = runtime_snapshot_fn
         self._http = http_session or requests.Session()
+        self._custom_http = http_session
         self._owns_http = http_session is None
+        self._local_command_handler = local_command_handler
+        self._local_outbox_handler = local_outbox_handler
+        self._local_seed_handler = local_seed_handler
         self._lock = threading.Lock()
+        self._push_io_lock = threading.Lock()
         self._wake_event = threading.Event()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._tunnel_threads: List[threading.Thread] = []
         self._heartbeat_requested = False
 
         self._targets: Dict[str, Dict[str, Any]] = {
@@ -351,6 +360,8 @@ class CollectorPushDispatcher:
                 "last_push_ms": 0,
                 "consecutive_failures": 0,
                 "last_error": "",
+                "tunnel_connected": False,
+                "last_tunnel_ms": 0,
             }
             for url in config.push_urls
         }
@@ -364,12 +375,25 @@ class CollectorPushDispatcher:
         self._wake_event.set()
         self._thread = threading.Thread(target=self._loop, name="leap-mirror-push", daemon=True)
         self._thread.start()
+        self._tunnel_threads = []
+        for idx, url in enumerate(self.config.push_urls):
+            t = threading.Thread(
+                target=self._tunnel_loop,
+                args=(url,),
+                name=f"leap-mirror-tunnel-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._tunnel_threads.append(t)
 
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+        for t in self._tunnel_threads:
+            t.join(timeout=2.0)
+        self._tunnel_threads.clear()
         if self._owns_http:
             try:
                 self._http.close()
@@ -409,6 +433,8 @@ class CollectorPushDispatcher:
                 {
                     "initialized": bool(st["initialized"]),
                     "last_push_ms": int(st["last_push_ms"] or 0),
+                    "tunnel_connected": bool(st.get("tunnel_connected", False)),
+                    "last_tunnel_ms": int(st.get("last_tunnel_ms") or 0),
                     "consecutive_failures": int(st["consecutive_failures"] or 0),
                     "last_error": str(st["last_error"] or ""),
                 }
@@ -437,6 +463,10 @@ class CollectorPushDispatcher:
         return None, last_sent_session_ms
 
     def _push_to_target(self, target_url: str) -> Dict[str, Any]:
+        with self._push_io_lock:
+            return self._push_to_target_locked(target_url)
+
+    def _push_to_target_locked(self, target_url: str) -> Dict[str, Any]:
         with self._lock:
             st = dict(self._targets[target_url])
             base_cursors = dict(st["cursors"])
@@ -462,6 +492,8 @@ class CollectorPushDispatcher:
                     },
                     timeout=12.0,
                 )
+                if hs_resp.get("defer_until_seed") is True:
+                    return {"ok": True, "mode": "waiting_mirror_seed"}
                 remote_cursors = normalize_mirror_cursors(hs_resp.get("mirror_cursors"))
                 remote_rev = int(hs_resp.get("known_revision") or 0)
                 base_cursors = remote_cursors
@@ -528,6 +560,8 @@ class CollectorPushDispatcher:
                     },
                     timeout=20.0,
                 )
+                if push_resp.get("defer_until_seed") is True:
+                    return {"ok": True, "mode": "waiting_mirror_seed"}
                 next_cursors = normalize_mirror_cursors(
                     push_resp.get("mirror_cursors") or delta.get("next_cursors")
                 )
@@ -581,6 +615,171 @@ class CollectorPushDispatcher:
             if should_run:
                 self.push_once_all()
 
+    def pump_tunnel_once(
+        self,
+        target_url: str,
+        http_session: Optional[requests.Session] = None,
+        pending_state: Optional[Dict[str, Any]] = None,
+        wait_sec: float = 15.0,
+    ) -> Dict[str, Any]:
+        """单步执行一次海外主节点 -> 国内镜像节点的反向指令与 Outbox 隧道轮询（无惧国内出站 GFW 阻断）。"""
+        sess = http_session or self._http
+        state = pending_state if isinstance(pending_state, dict) else {
+            "command_results": [],
+            "acked_outbox_ids": [],
+            "seed_completed": False,
+        }
+        resp = _request_peer_json(
+            sess,
+            target_url,
+            self.config.push_secret,
+            "POST",
+            "/api/mirror/tunnel",
+            json_body={
+                "command_results": state["command_results"],
+                "acked_outbox_ids": state["acked_outbox_ids"],
+                "seed_completed": bool(state["seed_completed"]),
+                "wait_sec": float(wait_sec),
+            },
+            timeout=max(10.0, float(wait_sec) + 12.0),
+        )
+        # 上一轮回执已被镜像端确认接收，立即清空本地待发回执缓冲
+        state["command_results"] = []
+        state["acked_outbox_ids"] = []
+        state["seed_completed"] = False
+
+        with self._lock:
+            t_mut = self._targets[target_url]
+            t_mut["tunnel_connected"] = True
+            t_mut["last_tunnel_ms"] = now_ms()
+
+        if not resp.get("has_work"):
+            return {"ok": True, "has_work": False}
+
+        need_immediate_push = False
+
+        # 1. 处理镜像端首次历史存量上送合并（如主节点暂停期间镜像本地独有的行程/账本）
+        seed_bundle = resp.get("seed")
+        if isinstance(seed_bundle, dict) and self._local_seed_handler is not None:
+            self._local_seed_handler(seed_bundle)
+            state["seed_completed"] = True
+            with self._lock:
+                self._targets[target_url]["initialized"] = False
+                self._targets[target_url]["last_pushed_revision"] = 0
+            need_immediate_push = True
+
+        # 2. 处理镜像端用户的持久化 Outbox 写操作
+        outbox_items = resp.get("outbox")
+        if isinstance(outbox_items, list) and self._local_outbox_handler is not None:
+            for item in outbox_items:
+                if not isinstance(item, dict):
+                    continue
+                ob_id = str(item.get("id") or "").strip()
+                op = str(item.get("op") or "").strip()
+                payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+                try:
+                    if op:
+                        self._local_outbox_handler(op, payload)
+                    if ob_id:
+                        state["acked_outbox_ids"].append(ob_id)
+                except Exception as exc:
+                    # 业务参数校验异常不永久卡死队列；数据库瞬时抖动留待下一轮重试
+                    if isinstance(exc, ValueError) and ob_id:
+                        state["acked_outbox_ids"].append(ob_id)
+
+        # 3. 处理镜像端断层游标重推请求
+        resync_cursors = resp.get("resync_from_cursors")
+        if isinstance(resync_cursors, dict):
+            with self._lock:
+                self._targets[target_url]["initialized"] = True
+                self._targets[target_url]["cursors"] = normalize_mirror_cursors(resync_cursors)
+                self._targets[target_url]["last_pushed_revision"] = 0
+            need_immediate_push = True
+
+        # 4. 处理镜像端实时转发的交互控制指令（405 预检、手动采样、导入凭据、启停/提频等）
+        commands = resp.get("commands")
+        if isinstance(commands, list) and self._local_command_handler is not None:
+            for cmd in commands:
+                if not isinstance(cmd, dict):
+                    continue
+                cid = str(cmd.get("cmd_id") or "").strip()
+                if not cid:
+                    continue
+                code, data, err_txt = self._local_command_handler(cmd)
+                if code < 400 and cmd.get("pull_after") is True:
+                    need_immediate_push = True
+                state["command_results"].append(
+                    {
+                        "cmd_id": cid,
+                        "ok": code < 400,
+                        "status_code": int(code),
+                        "data": data,
+                        "error": err_txt,
+                    }
+                )
+
+        if need_immediate_push:
+            # 先把刚才合并或新采样的增量推到镜像本地 SQLite，再回传指令完成信号，确保手机端紧接着刷新立刻读到最新数据
+            if state["seed_completed"]:
+                # 先通知镜像端解除 seed 门禁，再立即执行全量权威 ID 对齐推送
+                _request_peer_json(
+                    sess,
+                    target_url,
+                    self.config.push_secret,
+                    "POST",
+                    "/api/mirror/tunnel",
+                    json_body={
+                        "command_results": [],
+                        "acked_outbox_ids": state["acked_outbox_ids"],
+                        "seed_completed": True,
+                        "wait_sec": 0.0,
+                    },
+                    timeout=15.0,
+                )
+                state["acked_outbox_ids"] = []
+                state["seed_completed"] = False
+            self._push_to_target(target_url)
+
+        return {"ok": True, "has_work": True}
+
+    def _tunnel_loop(self, target_url: str) -> None:
+        dedicated_http = self._custom_http if self._custom_http is not None else requests.Session()
+        owns_dedicated = self._custom_http is None
+        pending_state: Dict[str, Any] = {
+            "command_results": [],
+            "acked_outbox_ids": [],
+            "seed_completed": False,
+        }
+        try:
+            while not self._stop_event.is_set():
+                has_pending_replies = bool(
+                    pending_state["command_results"]
+                    or pending_state["acked_outbox_ids"]
+                    or pending_state["seed_completed"]
+                )
+                try:
+                    self.pump_tunnel_once(
+                        target_url=target_url,
+                        http_session=dedicated_http,
+                        pending_state=pending_state,
+                        wait_sec=0.0 if has_pending_replies else 15.0,
+                    )
+                except UpstreamProxyError as exc:
+                    with self._lock:
+                        self._targets[target_url]["tunnel_connected"] = False
+                    wait_s = 8.0 if exc.status_code in (404, 409, 502, 503, 504) else 5.0
+                    self._stop_event.wait(timeout=wait_s)
+                except Exception:
+                    with self._lock:
+                        self._targets[target_url]["tunnel_connected"] = False
+                    self._stop_event.wait(timeout=5.0)
+        finally:
+            if owns_dedicated:
+                try:
+                    dedicated_http.close()
+                except Exception:
+                    pass
+
 
 class MirrorSyncManager:
     """国内只读加速镜像与控制透传协调器（仅在配置了 UPSTREAM_URL 时激活）。"""
@@ -600,14 +799,20 @@ class MirrorSyncManager:
         self._lock = threading.RLock()
         self._sync_io_lock = threading.Lock()
         self._wake_event = threading.Event()
+        self._tunnel_work_event = threading.Event()
         self._stop_event = threading.Event()
         self._initial_sync_done = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
         self._known_revision: int = 0
         self._last_sync_ms: int = 0
+        self._last_inbound_peer_ms: int = 0
         self._upstream_ok: bool = True
         self._last_sync_error: str = ""
+        self._tunnel_seq: int = 0
+        self._seed_inflight_until_ms: int = 0
+        self._gap_resync_requested: bool = False
+        self._pending_commands: Dict[str, Dict[str, Any]] = {}
         self._cached_session_summary: Dict[str, Any] = LeapSession().masked_summary()
         self._cached_poller_snapshot: Dict[str, Any] = {
             "running": True,
@@ -695,14 +900,120 @@ class MirrorSyncManager:
         )
 
     def enqueue_upstream_mutation(self, op: str, payload: Dict[str, Any]) -> None:
-        """将用户在镜像侧执行的低频数据修改写入持久化 Outbox 并立即唤醒后台协程同步至上游主库。"""
+        """将用户在镜像侧执行的低频数据修改写入持久化 Outbox 并立即唤醒反向隧道或后台协程同步至上游主库。"""
         if not self.config.is_mirror:
             return
         with self._lock:
+            self._tunnel_seq += 1
+            ob_id = f"ob_{now_ms()}_{self._tunnel_seq}"
             box = self._load_outbox()
-            box.append({"op": op, "payload": payload, "ts_ms": now_ms()})
+            box.append({"id": ob_id, "op": op, "payload": payload, "ts_ms": now_ms()})
             self._save_outbox(box)
+        self._tunnel_work_event.set()
         self._wake_event.set()
+
+    def is_tunnel_active(self, max_age_ms: int = 75_000) -> bool:
+        with self._lock:
+            return self._last_inbound_peer_ms > 0 and (now_ms() - self._last_inbound_peer_ms) <= max_age_ms
+
+    def process_tunnel_acks_and_poll_work(self, ack_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """由上游主采集节点反向长轮询 /api/mirror/tunnel 调用：处理上一轮回执并提取待执行种子/Outbox/交互指令。"""
+        cur_ts = now_ms()
+        with self._lock:
+            self._last_inbound_peer_ms = cur_ts
+            self._last_sync_ms = max(self._last_sync_ms, cur_ts)
+            self._upstream_ok = True
+            self._last_sync_error = ""
+
+        if isinstance(ack_payload, dict):
+            cmd_results = ack_payload.get("command_results")
+            if isinstance(cmd_results, list):
+                with self._lock:
+                    for item in cmd_results:
+                        if not isinstance(item, dict):
+                            continue
+                        cid = str(item.get("cmd_id") or "").strip()
+                        entry = self._pending_commands.get(cid)
+                        if entry is not None:
+                            entry["result"] = item
+                            entry["done_event"].set()
+
+            acked_ids_raw = ack_payload.get("acked_outbox_ids")
+            if isinstance(acked_ids_raw, list) and acked_ids_raw:
+                acked_set = {str(x).strip() for x in acked_ids_raw if str(x).strip()}
+                if acked_set:
+                    with self._lock:
+                        box = self._load_outbox()
+                        filtered = [it for it in box if str(it.get("id") or "") not in acked_set]
+                        self._save_outbox(filtered)
+
+            if ack_payload.get("seed_completed") is True:
+                self.db.set_meta(META_MIRROR_INITIAL_SEED_DONE, "1")
+                with self._lock:
+                    self._seed_inflight_until_ms = 0
+                    self._gap_resync_requested = True
+
+        return self.collect_pending_tunnel_work()
+
+    def collect_pending_tunnel_work(self) -> Dict[str, Any]:
+        cur_ts = now_ms()
+        seed_obj: Optional[Dict[str, Any]] = None
+        if self.db.get_meta(META_MIRROR_INITIAL_SEED_DONE, "0") != "1":
+            should_build_seed = False
+            with self._lock:
+                if cur_ts >= self._seed_inflight_until_ms:
+                    self._seed_inflight_until_ms = cur_ts + 45_000
+                    should_build_seed = True
+            if should_build_seed:
+                self.db.settle_or_prune_orphan_local_active_trips()
+                archive = self.db.export_completed_archive_for_seed(batch_trips=50)
+                sess_dict, sess_ms = self.db.get_session_with_meta()
+                seed_obj = {
+                    "session": sess_dict,
+                    "session_updated_ms": sess_ms,
+                    "archive": archive,
+                }
+
+        commands_out: List[Dict[str, Any]] = []
+        outbox_out: List[Dict[str, Any]] = []
+        resync_cursors: Optional[Dict[str, int]] = None
+
+        with self._lock:
+            for entry in self._pending_commands.values():
+                if not entry.get("dispatched"):
+                    entry["dispatched"] = True
+                    commands_out.append(dict(entry["cmd"]))
+
+            raw_box = self._load_outbox()
+            box_mutated = False
+            for idx, item in enumerate(raw_box):
+                if not item.get("id"):
+                    self._tunnel_seq += 1
+                    item["id"] = f"ob_{cur_ts}_{self._tunnel_seq}_{idx}"
+                    box_mutated = True
+                last_sent = int(item.get("_sent_ms") or 0)
+                if cur_ts - last_sent >= 20_000:
+                    item["_sent_ms"] = cur_ts
+                    box_mutated = True
+                    outbox_out.append({"id": item["id"], "op": item.get("op"), "payload": item.get("payload")})
+            if box_mutated:
+                self._save_outbox(raw_box)
+
+            if self._gap_resync_requested and self.db.get_meta(META_MIRROR_INITIAL_SEED_DONE, "0") == "1":
+                self._gap_resync_requested = False
+                resync_cursors = self.get_pull_cursors()
+
+        has_work = bool(seed_obj is not None or commands_out or outbox_out or resync_cursors is not None)
+        if not has_work:
+            return {"ok": True, "has_work": False}
+        return {
+            "ok": True,
+            "has_work": True,
+            "seed": seed_obj,
+            "commands": commands_out,
+            "outbox": outbox_out,
+            "resync_from_cursors": resync_cursors,
+        }
 
     def flush_outbox(self) -> int:
         """按序将镜像端累积的用户写操作重放至上游主库；任一请求因网络抖动失败时保留剩余队列待下次重试。"""
@@ -851,9 +1162,17 @@ class MirrorSyncManager:
         """处理上游主采集节点主动推送的增量包或实时车况心跳。"""
         if not isinstance(payload, dict):
             raise ValueError("push payload 必须为对象")
+        with self._lock:
+            self._last_inbound_peer_ms = now_ms()
         if self.db.get_meta(META_MIRROR_INITIAL_SEED_DONE, "0") != "1":
-            self._wake_event.set()
-            raise UpstreamProxyError("镜像节点正在合并本地历史存量数据，请稍后重试推送", status_code=503)
+            self._tunnel_work_event.set()
+            return {
+                "ok": True,
+                "defer_until_seed": True,
+                "applied": {},
+                "mirror_cursors": self.get_pull_cursors(),
+                "known_revision": 0,
+            }
 
         sess_sync = payload.get("session_sync")
         if isinstance(sess_sync, dict) and isinstance(sess_sync.get("session"), dict):
@@ -906,7 +1225,11 @@ class MirrorSyncManager:
                     need_gap_pull = True
 
         if need_gap_pull:
-            self._wake_event.set()
+            with self._lock:
+                self._gap_resync_requested = True
+            self._tunnel_work_event.set()
+            if not self.is_tunnel_active():
+                self._wake_event.set()
 
         with self._lock:
             known_rev = self._known_revision
@@ -1088,6 +1411,7 @@ class MirrorSyncManager:
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self._tunnel_work_event.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
         if self._owns_http:
@@ -1098,12 +1422,20 @@ class MirrorSyncManager:
 
     def wake(self) -> None:
         if self.config.is_mirror:
-            self._wake_event.set()
+            self._tunnel_work_event.set()
+            if not self.is_tunnel_active():
+                self._wake_event.set()
 
     def _loop(self) -> None:
+        # 启动初期先让出 6 秒优先等待海外主节点反向隧道连入（免除国内机房直连海外 *.hf.space 的出站超时干扰）
+        self._stop_event.wait(timeout=6.0)
         while not self._stop_event.is_set():
+            if self.is_tunnel_active():
+                self._wake_event.wait(timeout=30.0)
+                self._wake_event.clear()
+                continue
             res = self.pull_delta_until_caught_up()
-            wait_sec = float(self.config.pull_interval_sec) if res.get("ok") else 20.0
+            wait_sec = float(self.config.pull_interval_sec) if res.get("ok") else 25.0
             self._wake_event.wait(timeout=wait_sec)
             self._wake_event.clear()
 
@@ -1117,6 +1449,7 @@ class MirrorSyncManager:
                 if self._cached_session_summary.get("logged_in")
                 else (local_sess.masked_summary() if local_sess else dict(self._cached_session_summary))
             )
+            tunnel_on = self.is_tunnel_active()
             return {
                 "session": sess_summary,
                 "poller": dict(self._cached_poller_snapshot),
@@ -1124,9 +1457,10 @@ class MirrorSyncManager:
                 "mirror": {
                     "enabled": True,
                     "role": "mirror",
-                    "upstream_ok": self._upstream_ok,
+                    "tunnel_active": tunnel_on,
+                    "upstream_ok": True if tunnel_on else self._upstream_ok,
                     "last_sync_ms": self._last_sync_ms,
-                    "last_sync_error": self._last_sync_error,
+                    "last_sync_error": "" if tunnel_on else self._last_sync_error,
                     "known_revision": self._known_revision,
                     "pending_outbox": len(self._load_outbox()),
                 },
@@ -1151,6 +1485,44 @@ class MirrorSyncManager:
         timeout: float = 20.0,
         pull_after: bool = False,
     ) -> Dict[str, Any]:
+        # 优先走海外主采集节点已建立的反向长轮询隧道（0 国内出站阻塞，亚秒级往返）
+        if self.is_tunnel_active():
+            done_evt = threading.Event()
+            with self._lock:
+                self._tunnel_seq += 1
+                cid = f"cmd_{now_ms()}_{self._tunnel_seq}"
+                cmd_obj = {
+                    "cmd_id": cid,
+                    "method": method.upper(),
+                    "path": path,
+                    "params": params,
+                    "json_body": json_body,
+                    "pull_after": bool(pull_after),
+                }
+                self._pending_commands[cid] = {
+                    "cmd": cmd_obj,
+                    "dispatched": False,
+                    "done_event": done_evt,
+                    "result": None,
+                }
+            self._tunnel_work_event.set()
+            try:
+                finished = done_evt.wait(timeout=max(2.0, float(timeout)))
+                with self._lock:
+                    entry = self._pending_commands.pop(cid, None)
+                if not finished or entry is None or not isinstance(entry.get("result"), dict):
+                    raise UpstreamProxyError("等待上游采集节点反向隧道响应超时，请稍后重试", status_code=504)
+                res_env = entry["result"]
+                st_code = int(res_env.get("status_code") or 200)
+                if st_code >= 400 or not res_env.get("ok", True):
+                    err_msg = str(res_env.get("error") or f"上游节点返回异常 (HTTP {st_code})")
+                    raise UpstreamProxyError(err_msg, status_code=max(400, st_code))
+                data = res_env.get("data")
+                return data if isinstance(data, dict) else {}
+            finally:
+                with self._lock:
+                    self._pending_commands.pop(cid, None)
+
         res = _request_peer_json(
             self._http,
             self.config.upstream_url,

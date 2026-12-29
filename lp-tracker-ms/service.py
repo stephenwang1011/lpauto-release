@@ -22,8 +22,8 @@ from mirror_sync import (
 from ota_updater import OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfigValidationError
 
-TRACKER_SERVICE_VERSION = "6.4.18"
-TRACKER_SERVICE_VERSION_CODE = 6_004_018
+TRACKER_SERVICE_VERSION = "6.4.19"
+TRACKER_SERVICE_VERSION_CODE = 6_004_019
 WEB_AUTH_COOKIE_NAME = "lp_tracker_session"
 WEB_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 3600
 
@@ -267,6 +267,9 @@ class TrackerService:
                 config=self.mirror_config,
                 runtime_snapshot_fn=self._build_runtime_snapshot_for_mirror,
                 http_session=mirror_http_session,
+                local_command_handler=self._execute_local_command_for_tunnel,
+                local_outbox_handler=self._execute_local_outbox_for_tunnel,
+                local_seed_handler=self._apply_mirror_seed_for_tunnel,
             )
             self.db.set_on_data_mutated(self.push_dispatcher.notify_data_mutated)
             self.poller.set_on_poll_completed(self.push_dispatcher.notify_poll_completed)
@@ -1125,3 +1128,134 @@ class TrackerService:
             self.poller.last_error = ""
             self.poller.wake(reason="mirror_session_sync")
         return {"ok": True, "updated": changed}
+
+    def _apply_mirror_seed_for_tunnel(self, seed_bundle: Dict[str, Any]) -> None:
+        if not isinstance(seed_bundle, dict):
+            return
+        sess_dict = seed_bundle.get("session")
+        sess_ms = int(seed_bundle.get("session_updated_ms") or 0)
+        if isinstance(sess_dict, dict) and sess_ms > 0:
+            self.handle_mirror_sync_session({"session": sess_dict, "updated_at_ms": sess_ms})
+
+        archive = seed_bundle.get("archive")
+        if not isinstance(archive, dict):
+            return
+        trip_batches = archive.get("trip_batches") if isinstance(archive.get("trip_batches"), list) else []
+        health_snaps = archive.get("health_snapshots") if isinstance(archive.get("health_snapshots"), list) else []
+        if trip_batches or health_snaps:
+            batches_to_apply = trip_batches if trip_batches else [[]]
+            for idx, batch in enumerate(batches_to_apply):
+                if isinstance(batch, list):
+                    self.import_trips_archive(
+                        trips=batch,
+                        health_snapshots=health_snaps[:200] if idx == 0 else None,
+                        is_mirror_hop=True,
+                    )
+        profiles_map = archive.get("profiles_by_vin") if isinstance(archive.get("profiles_by_vin"), dict) else {}
+        for v_vin, prof in profiles_map.items():
+            if v_vin and isinstance(prof, dict):
+                self.sync_vehicle_profile(vin=str(v_vin), profile=prof, is_mirror_hop=True)
+        ledgers_map = archive.get("ledgers_by_vin") if isinstance(archive.get("ledgers_by_vin"), dict) else {}
+        for v_vin, ledger in ledgers_map.items():
+            if v_vin and isinstance(ledger, dict):
+                self.sync_charge_ledger(
+                    vin=str(v_vin),
+                    anchor=ledger.get("anchor"),
+                    cycles=ledger.get("cycles"),
+                    pricing=ledger.get("pricing"),
+                    is_mirror_hop=True,
+                )
+
+    def _execute_local_outbox_for_tunnel(self, op: str, body: Dict[str, Any]) -> None:
+        if op == "delete_trip":
+            tid = int(body.get("trip_id") or 0)
+            if tid > 0:
+                self.delete_trip(tid, is_mirror_hop=True)
+        elif op == "sync_charge_ledger":
+            self.sync_charge_ledger(
+                vin=body.get("vin"),
+                anchor=body.get("anchor"),
+                cycles=body.get("cycles"),
+                pricing=body.get("pricing"),
+                limit=int(body.get("limit") or 2000),
+                is_mirror_hop=True,
+            )
+        elif op == "sync_vehicle_profile":
+            self.sync_vehicle_profile(vin=body.get("vin"), profile=body.get("profile"), is_mirror_hop=True)
+        elif op == "update_trip_locations":
+            self.update_trip_locations(vin=body.get("vin"), items=body.get("items"), is_mirror_hop=True)
+        elif op == "update_trip_ec":
+            self.update_trip_energy_breakdowns(vin=body.get("vin"), items=body.get("items"), is_mirror_hop=True)
+        elif op == "import_trips_archive":
+            self.import_trips_archive(
+                trips=body.get("trips") if isinstance(body.get("trips"), list) else [],
+                health_snapshots=body.get("health_snapshots") if isinstance(body.get("health_snapshots"), list) else None,
+                is_mirror_hop=True,
+            )
+
+    def _execute_local_command_for_tunnel(self, cmd: Dict[str, Any]) -> Tuple[int, Dict[str, Any], str]:
+        method = str(cmd.get("method") or "POST").upper()
+        path = str(cmd.get("path") or "").strip()
+        q = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
+        body = cmd.get("json_body") if isinstance(cmd.get("json_body"), dict) else {}
+        try:
+            if method == "POST" and path == "/api/session/import":
+                res = self.import_session(
+                    raw_auth=str(body.get("raw_auth") or ""),
+                    phone=str(body.get("phone") or ""),
+                    vin=str(body.get("vin") or ""),
+                    is_mirror_hop=True,
+                )
+            elif method == "POST" and path == "/api/session/clear":
+                res = self.clear_session(is_mirror_hop=True)
+            elif method == "POST" and path == "/api/poll/once":
+                res = self.poll_once(is_mirror_hop=True)
+            elif method == "POST" and path == "/api/poller/control":
+                res = self.set_poller_paused(bool(body.get("paused")), is_mirror_hop=True)
+            elif method == "GET" and path == "/api/poller/config":
+                res = self.get_poller_config(is_mirror_hop=True)
+            elif method == "POST" and path == "/api/poller/config":
+                res = self.update_poller_config(body, is_mirror_hop=True)
+            elif method == "POST" and path == "/api/poller/boost":
+                res = self.activate_poller_boost(
+                    duration_sec=int(body.get("duration_sec") or 300),
+                    reason=str(body.get("reason") or "app_open"),
+                    is_mirror_hop=True,
+                )
+            elif method == "POST" and path == "/api/diag/gateway-probe":
+                res = self.probe_gateway_reachability(is_mirror_hop=True)
+            elif method == "GET" and path == "/api/energy-composition":
+                res = self.query_energy_composition(
+                    begin_time=int(q.get("begin_time") or 0),
+                    end_time=int(q.get("end_time") or 0),
+                    vin=q.get("vin"),
+                    is_mirror_hop=True,
+                )
+            elif method == "POST" and path == "/api/trips/backfill-ec":
+                res = self.backfill_trip_energy_composition(
+                    vin=body.get("vin") or None,
+                    limit=int(body.get("limit") or 20),
+                    is_mirror_hop=True,
+                )
+            elif method == "GET" and path == "/api/diag/logs":
+                ab_raw = q.get("abnormal_only")
+                ab_flag = ab_raw is True or str(ab_raw or "").lower() in ("1", "true", "yes")
+                res = self.query_diag_logs(
+                    trip_id=int(q["trip_id"]) if q.get("trip_id") is not None else None,
+                    vin=q.get("vin"),
+                    start_ms=int(q["start_ms"]) if q.get("start_ms") is not None else None,
+                    end_ms=int(q["end_ms"]) if q.get("end_ms") is not None else None,
+                    hours=float(q.get("hours") or 6.0),
+                    abnormal_only=ab_flag,
+                    limit=int(q.get("limit") or 800),
+                    is_mirror_hop=True,
+                )
+            elif method == "POST" and path == "/api/diag/clear":
+                res = self.clear_diag_logs(vin=body.get("vin") or None, is_mirror_hop=True)
+            else:
+                return 404, {}, f"未知跨云转发指令: {method} {path}"
+            return 200, res, ""
+        except (ValueError, LeapApiError, PollerConfigValidationError) as exc:
+            return 400, {}, str(exc)
+        except Exception as exc:
+            return 500, {}, f"{type(exc).__name__}: {str(exc)[:140]}"
