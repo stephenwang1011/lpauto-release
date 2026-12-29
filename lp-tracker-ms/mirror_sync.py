@@ -405,21 +405,23 @@ class CollectorPushDispatcher:
             return
         self._wake_event.set()
 
-    def notify_poll_completed(self, _result: Optional[Dict[str, Any]] = None) -> None:
+    def notify_poll_completed(self, result: Optional[Dict[str, Any]] = None) -> None:
         if not self.config.has_push_targets:
             return
         cur_ms = now_ms()
         hb_gap_ms = self.config.idle_heartbeat_sec * 1000
-        need_hb = False
+        err_changed = isinstance(result, dict) and result.get("_error_changed") is True
+        need_hb = err_changed
         cur_rev = self.db.data_revision
         with self._lock:
-            for st in self._targets.values():
-                if (not st["initialized"]) or st["last_pushed_revision"] < cur_rev:
-                    need_hb = True
-                    break
-                if cur_ms - int(st["last_push_ms"] or 0) >= hb_gap_ms:
-                    need_hb = True
-                    break
+            if not need_hb:
+                for st in self._targets.values():
+                    if (not st["initialized"]) or st["last_pushed_revision"] < cur_rev:
+                        need_hb = True
+                        break
+                    if cur_ms - int(st["last_push_ms"] or 0) >= hb_gap_ms:
+                        need_hb = True
+                        break
             if need_hb:
                 self._heartbeat_requested = True
         if need_hb:
@@ -496,6 +498,7 @@ class CollectorPushDispatcher:
                     return {"ok": True, "mode": "waiting_mirror_seed"}
                 remote_cursors = normalize_mirror_cursors(hs_resp.get("mirror_cursors"))
                 remote_rev = int(hs_resp.get("known_revision") or 0)
+                boot_caught_up = self.db.is_mirror_caught_up_at_boot(remote_cursors)
                 base_cursors = remote_cursors
                 with self._lock:
                     t_mut = self._targets[target_url]
@@ -505,7 +508,7 @@ class CollectorPushDispatcher:
                     t_mut["last_push_ms"] = now_ms()
                     t_mut["consecutive_failures"] = 0
                     t_mut["last_error"] = ""
-                    if remote_rev == cur_rev and any(v > 0 for v in remote_cursors.values()):
+                    if boot_caught_up or (remote_rev == cur_rev and any(v > 0 for v in remote_cursors.values())):
                         t_mut["last_pushed_revision"] = cur_rev
                         return {"ok": True, "mode": "handshake_up_to_date"}
 
@@ -810,7 +813,10 @@ class MirrorSyncManager:
         self._upstream_ok: bool = True
         self._last_sync_error: str = ""
         self._tunnel_seq: int = 0
+        self._tunnel_conn_gen: int = 0
         self._seed_inflight_until_ms: int = 0
+        self._seed_done_cached: bool = False
+        self._outbox_next_ready_ms: int = 0
         self._gap_resync_requested: bool = False
         self._pending_commands: Dict[str, Dict[str, Any]] = {}
         self._cached_session_summary: Dict[str, Any] = LeapSession().masked_summary()
@@ -844,6 +850,7 @@ class MirrorSyncManager:
             self.db.set_meta(META_MIRROR_UPSTREAM_FP, fp)
             self.db.set_meta(META_MIRROR_PULL_CURSORS, json.dumps(empty_mirror_cursors(), separators=(",", ":")))
             self.db.set_meta(META_MIRROR_INITIAL_SEED_DONE, "0")
+            self.db.set_meta(META_MIRROR_CACHED_RUNTIME, "")
 
         raw_rt = self.db.get_meta(META_MIRROR_CACHED_RUNTIME, "")
         if raw_rt:
@@ -854,6 +861,8 @@ class MirrorSyncManager:
                         self._cached_session_summary = dict(parsed_rt["session"])
                     if isinstance(parsed_rt.get("poller"), dict):
                         self._cached_poller_snapshot = {**self._cached_poller_snapshot, **parsed_rt["poller"]}
+                    if parsed_rt.get("known_revision"):
+                        self._known_revision = max(0, int(parsed_rt.get("known_revision") or 0))
             except Exception:
                 pass
 
@@ -868,6 +877,8 @@ class MirrorSyncManager:
                     self.db.set_meta(META_MIRROR_INITIAL_SEED_DONE, "1")
             except Exception:
                 pass
+        self._seed_done_cached = self.db.get_meta(META_MIRROR_INITIAL_SEED_DONE, "0") == "1"
+        self._refresh_outbox_ready_hint(self._load_outbox())
 
     def get_pull_cursors(self) -> Dict[str, int]:
         raw = self.db.get_meta(META_MIRROR_PULL_CURSORS, "")
@@ -892,8 +903,26 @@ class MirrorSyncManager:
         except Exception:
             return []
 
+    def _refresh_outbox_ready_hint(self, items: List[Dict[str, Any]], active_gen: Optional[int] = None) -> None:
+        if not items:
+            self._outbox_next_ready_ms = 0
+            return
+        gen_now = self._tunnel_conn_gen if active_gen is None else int(active_gen)
+        ready_times: List[int] = []
+        for it in items:
+            sent_ms = int(it.get("_sent_ms") or 0)
+            sent_gen = int(it.get("_sent_gen") or 0)
+            if sent_ms <= 0:
+                ready_times.append(1)
+            elif 0 < sent_gen < gen_now:
+                ready_times.append(sent_ms + 3_000)
+            else:
+                ready_times.append(sent_ms + 20_000)
+        self._outbox_next_ready_ms = max(1, min(ready_times))
+
     def _save_outbox(self, items: List[Dict[str, Any]]) -> None:
         trimmed = items[-self.MAX_OUTBOX_ITEMS :] if items else []
+        self._refresh_outbox_ready_hint(trimmed)
         self.db.set_meta(
             META_MIRROR_PENDING_OUTBOX,
             json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")) if trimmed else "",
@@ -916,14 +945,37 @@ class MirrorSyncManager:
         with self._lock:
             return self._last_inbound_peer_ms > 0 and (now_ms() - self._last_inbound_peer_ms) <= max_age_ms
 
-    def process_tunnel_acks_and_poll_work(self, ack_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """由上游主采集节点反向长轮询 /api/mirror/tunnel 调用：处理上一轮回执并提取待执行种子/Outbox/交互指令。"""
+    def peek_tunnel_state(self, expected_gen: int) -> str:
+        """纯内存 O(1) 检查当前长轮询连接代次与待办状态（待机等待期间 0 线程池调度、0 SQLite 查询）。"""
         cur_ts = now_ms()
         with self._lock:
+            if self._tunnel_conn_gen != expected_gen:
+                return "superseded"
+            if (not self._seed_done_cached) and cur_ts >= self._seed_inflight_until_ms:
+                return "ready"
+            for entry in self._pending_commands.values():
+                disp_gen = int(entry.get("dispatched_gen") or 0)
+                disp_cnt = int(entry.get("dispatch_count") or 0)
+                if disp_gen == 0 or (disp_gen < self._tunnel_conn_gen and disp_cnt < 2):
+                    return "ready"
+            if self._outbox_next_ready_ms > 0 and cur_ts >= self._outbox_next_ready_ms:
+                return "ready"
+            if self._gap_resync_requested and self._seed_done_cached:
+                return "ready"
+            return "idle"
+
+    def process_tunnel_acks_and_poll_work(self, ack_payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """由上游主采集节点反向长轮询 /api/mirror/tunnel 调用：递增连接代次淘汰半开僵尸旧连接、处理回执并提取待办。"""
+        cur_ts = now_ms()
+        with self._lock:
+            self._tunnel_conn_gen += 1
+            conn_gen = self._tunnel_conn_gen
             self._last_inbound_peer_ms = cur_ts
             self._last_sync_ms = max(self._last_sync_ms, cur_ts)
             self._upstream_ok = True
             self._last_sync_error = ""
+            if self._outbox_next_ready_ms > 0:
+                self._refresh_outbox_ready_hint(self._load_outbox(), active_gen=conn_gen)
 
         if isinstance(ack_payload, dict):
             cmd_results = ack_payload.get("command_results")
@@ -950,18 +1002,26 @@ class MirrorSyncManager:
             if ack_payload.get("seed_completed") is True:
                 self.db.set_meta(META_MIRROR_INITIAL_SEED_DONE, "1")
                 with self._lock:
+                    self._seed_done_cached = True
                     self._seed_inflight_until_ms = 0
                     self._gap_resync_requested = True
 
-        return self.collect_pending_tunnel_work()
+        polled = self.collect_pending_tunnel_work(expected_gen=conn_gen)
+        return {**polled, "_conn_gen": conn_gen}
 
-    def collect_pending_tunnel_work(self) -> Dict[str, Any]:
+    def collect_pending_tunnel_work(self, expected_gen: Optional[int] = None) -> Dict[str, Any]:
         cur_ts = now_ms()
+        with self._lock:
+            if expected_gen is not None and self._tunnel_conn_gen != expected_gen:
+                return {"ok": True, "has_work": False, "superseded": True}
+            active_gen = self._tunnel_conn_gen
+
         seed_obj: Optional[Dict[str, Any]] = None
         if self.db.get_meta(META_MIRROR_INITIAL_SEED_DONE, "0") != "1":
             should_build_seed = False
             with self._lock:
-                if cur_ts >= self._seed_inflight_until_ms:
+                self._seed_done_cached = False
+                if (expected_gen is None or self._tunnel_conn_gen == expected_gen) and cur_ts >= self._seed_inflight_until_ms:
                     self._seed_inflight_until_ms = cur_ts + 45_000
                     should_build_seed = True
             if should_build_seed:
@@ -973,15 +1033,27 @@ class MirrorSyncManager:
                     "session_updated_ms": sess_ms,
                     "archive": archive,
                 }
+        else:
+            with self._lock:
+                self._seed_done_cached = True
 
         commands_out: List[Dict[str, Any]] = []
         outbox_out: List[Dict[str, Any]] = []
         resync_cursors: Optional[Dict[str, int]] = None
 
         with self._lock:
+            if expected_gen is not None and self._tunnel_conn_gen != expected_gen:
+                if seed_obj is not None:
+                    self._seed_inflight_until_ms = 0
+                return {"ok": True, "has_work": False, "superseded": True}
+
             for entry in self._pending_commands.values():
-                if not entry.get("dispatched"):
-                    entry["dispatched"] = True
+                disp_gen = int(entry.get("dispatched_gen") or 0)
+                disp_cnt = int(entry.get("dispatch_count") or 0)
+                # 首次派发，或前序隧道响应在公网半途丢包后新代次隧道已重连（disp_gen < active_gen）时自动补派一次
+                if disp_gen == 0 or (disp_gen < active_gen and disp_cnt < 2):
+                    entry["dispatched_gen"] = max(1, active_gen)
+                    entry["dispatch_count"] = disp_cnt + 1
                     commands_out.append(dict(entry["cmd"]))
 
             raw_box = self._load_outbox()
@@ -992,14 +1064,18 @@ class MirrorSyncManager:
                     item["id"] = f"ob_{cur_ts}_{self._tunnel_seq}_{idx}"
                     box_mutated = True
                 last_sent = int(item.get("_sent_ms") or 0)
-                if cur_ts - last_sent >= 20_000:
+                last_sent_gen = int(item.get("_sent_gen") or 0)
+                if last_sent == 0 or (cur_ts - last_sent >= 20_000) or (0 < last_sent_gen < active_gen and cur_ts - last_sent >= 3_000):
                     item["_sent_ms"] = cur_ts
+                    item["_sent_gen"] = active_gen
                     box_mutated = True
                     outbox_out.append({"id": item["id"], "op": item.get("op"), "payload": item.get("payload")})
             if box_mutated:
                 self._save_outbox(raw_box)
+            else:
+                self._refresh_outbox_ready_hint(raw_box)
 
-            if self._gap_resync_requested and self.db.get_meta(META_MIRROR_INITIAL_SEED_DONE, "0") == "1":
+            if self._gap_resync_requested and self._seed_done_cached:
                 self._gap_resync_requested = False
                 resync_cursors = self.get_pull_cursors()
 
@@ -1043,7 +1119,10 @@ class MirrorSyncManager:
                             self.config.upstream_secret,
                             "POST",
                             f"/api/trips/{tid}/delete",
-                            json_body={},
+                            json_body={
+                                "vin": str(body.get("vin") or ""),
+                                "start_time_ms": int(body.get("start_time_ms") or 0),
+                            },
                             timeout=15.0,
                         )
                 elif op == "sync_charge_ledger":
@@ -1114,21 +1193,56 @@ class MirrorSyncManager:
             self._save_outbox(remaining + newly_appended)
         return flushed
 
+    def _persist_cached_runtime(self) -> None:
+        with self._lock:
+            snap = {
+                "session": dict(self._cached_session_summary),
+                "poller": {
+                    "running": bool(self._cached_poller_snapshot.get("running", True)),
+                    "paused": bool(self._cached_poller_snapshot.get("paused", False)),
+                    "last_poll_ms": int(self._cached_poller_snapshot.get("last_poll_ms") or 0),
+                    "next_interval_sec": int(self._cached_poller_snapshot.get("next_interval_sec") or 90),
+                    "config": dict(self._cached_poller_snapshot.get("config") or {}),
+                },
+                "known_revision": int(self._known_revision or 0),
+            }
+        try:
+            self.db.set_meta(
+                META_MIRROR_CACHED_RUNTIME,
+                json.dumps(snap, ensure_ascii=False, separators=(",", ":")),
+            )
+        except Exception:
+            pass
+
+    def update_cached_poller_config(self, config_dict: Dict[str, Any]) -> None:
+        if not isinstance(config_dict, dict):
+            return
+        with self._lock:
+            self._cached_poller_snapshot = {
+                **self._cached_poller_snapshot,
+                "config": dict(config_dict),
+            }
+        self._persist_cached_runtime()
+
     def _update_runtime_cache(self, runtime: Optional[Dict[str, Any]]) -> None:
         if not isinstance(runtime, dict):
             return
         persist_needed = False
+        should_clear_local_sess = False
         with self._lock:
             sess = runtime.get("session")
             if isinstance(sess, dict):
                 if sess != self._cached_session_summary:
                     persist_needed = True
                 self._cached_session_summary = dict(sess)
+                if sess.get("logged_in") is False and self._seed_done_cached:
+                    should_clear_local_sess = True
             poller = runtime.get("poller")
             if isinstance(poller, dict):
                 prev_paused = self._cached_poller_snapshot.get("paused")
+                prev_cfg = self._cached_poller_snapshot.get("config")
                 self._cached_poller_snapshot = dict(poller)
-                if poller.get("paused") != prev_paused:
+                if poller.get("paused") != prev_paused or poller.get("config") != prev_cfg:
                     persist_needed = True
             if "live_vehicle" in runtime:
                 lv = runtime.get("live_vehicle")
@@ -1137,26 +1251,13 @@ class MirrorSyncManager:
             self._upstream_ok = True
             self._last_sync_error = ""
 
-        if persist_needed:
+        if should_clear_local_sess and self.db.load_session() is not None:
             try:
-                self.db.set_meta(
-                    META_MIRROR_CACHED_RUNTIME,
-                    json.dumps(
-                        {
-                            "session": self._cached_session_summary,
-                            "poller": {
-                                "running": bool(self._cached_poller_snapshot.get("running", True)),
-                                "paused": bool(self._cached_poller_snapshot.get("paused", False)),
-                                "last_poll_ms": int(self._cached_poller_snapshot.get("last_poll_ms") or 0),
-                                "next_interval_sec": int(self._cached_poller_snapshot.get("next_interval_sec") or 90),
-                            },
-                        },
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    ),
-                )
+                self.db.clear_session()
             except Exception:
                 pass
+        if persist_needed:
+            self._persist_cached_runtime()
 
     def receive_upstream_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """处理上游主采集节点主动推送的增量包或实时车况心跳。"""
@@ -1188,20 +1289,32 @@ class MirrorSyncManager:
         incoming_rev = int(payload.get("data_revision") or 0)
 
         if payload.get("handshake_only") is True or payload.get("up_to_date") is True:
+            rev_persisted = False
             with self._lock:
                 cur_cursors = self.get_pull_cursors()
-                if payload.get("up_to_date") is True and incoming_rev > 0 and self._known_revision == incoming_rev:
+                if (
+                    payload.get("up_to_date") is True
+                    and incoming_rev > 0
+                    and not self._gap_resync_requested
+                    and any(v > 0 for v in cur_cursors.values())
+                    and self._known_revision != incoming_rev
+                ):
                     self._known_revision = incoming_rev
-                return {
-                    "ok": True,
-                    "applied": {},
-                    "mirror_cursors": cur_cursors,
-                    "known_revision": self._known_revision,
-                }
+                    rev_persisted = True
+                known_now = self._known_revision
+            if rev_persisted:
+                self._persist_cached_runtime()
+            return {
+                "ok": True,
+                "applied": {},
+                "mirror_cursors": cur_cursors,
+                "known_revision": known_now,
+            }
 
         delta = payload.get("delta")
         applied_stats: Dict[str, int] = {}
         need_gap_pull = False
+        rev_changed = False
 
         with self._sync_io_lock:
             local_cursors = self.get_pull_cursors()
@@ -1217,12 +1330,17 @@ class MirrorSyncManager:
                         local_cursors = norm_next
                         if not delta.get("has_more") and incoming_rev > 0:
                             with self._lock:
-                                self._known_revision = incoming_rev
+                                if self._known_revision != incoming_rev:
+                                    self._known_revision = incoming_rev
+                                    rev_changed = True
                     else:
                         # 推送批次与本地水位存在断层：数据已幂等落库，立即唤醒后台补拉弥合断层游标
                         need_gap_pull = True
                 else:
                     need_gap_pull = True
+
+        if rev_changed:
+            self._persist_cached_runtime()
 
         if need_gap_pull:
             with self._lock:
@@ -1361,9 +1479,13 @@ class MirrorSyncManager:
                     remote_rev = int(resp.get("data_revision") or 0)
 
                     if resp.get("up_to_date") is True:
+                        rev_changed_pull = False
                         with self._lock:
-                            if remote_rev > 0:
+                            if remote_rev > 0 and self._known_revision != remote_rev:
                                 self._known_revision = remote_rev
+                                rev_changed_pull = True
+                        if rev_changed_pull:
+                            self._persist_cached_runtime()
                         break
 
                     delta = resp.get("delta")
@@ -1378,9 +1500,13 @@ class MirrorSyncManager:
                     batches += 1
 
                     if not delta.get("has_more"):
+                        rev_changed_pull = False
                         with self._lock:
-                            if remote_rev > 0:
+                            if remote_rev > 0 and self._known_revision != remote_rev:
                                 self._known_revision = remote_rev
+                                rev_changed_pull = True
+                        if rev_changed_pull:
+                            self._persist_cached_runtime()
                         break
 
             self._initial_sync_done.set()
@@ -1444,11 +1570,10 @@ class MirrorSyncManager:
     def status_overlay(self) -> Dict[str, Any]:
         with self._lock:
             local_sess = self.db.load_session()
-            sess_summary = (
-                dict(self._cached_session_summary)
-                if self._cached_session_summary.get("logged_in")
-                else (local_sess.masked_summary() if local_sess else dict(self._cached_session_summary))
-            )
+            if self._last_sync_ms > 0 or self._cached_session_summary.get("logged_in"):
+                sess_summary = dict(self._cached_session_summary)
+            else:
+                sess_summary = local_sess.masked_summary() if local_sess else dict(self._cached_session_summary)
             tunnel_on = self.is_tunnel_active()
             return {
                 "session": sess_summary,
@@ -1501,7 +1626,8 @@ class MirrorSyncManager:
                 }
                 self._pending_commands[cid] = {
                     "cmd": cmd_obj,
-                    "dispatched": False,
+                    "dispatched_gen": 0,
+                    "dispatch_count": 0,
                     "done_event": done_evt,
                     "result": None,
                 }
@@ -1559,19 +1685,27 @@ class MirrorSyncManager:
         with self._lock:
             self._cached_session_summary = LeapSession().masked_summary()
             self._cached_live_vehicle = None
-        return self.forward_request("POST", "/api/session/clear", json_body={}, timeout=15.0)
+        self._persist_cached_runtime()
+        return self.forward_request("POST", "/api/session/clear", json_body={}, timeout=15.0, pull_after=True)
 
     def forward_poll_once(self) -> Dict[str, Any]:
         res = self.forward_request("POST", "/api/poll/once", json_body={}, timeout=25.0, pull_after=True)
         return res
 
     def forward_poller_control(self, paused: bool) -> Dict[str, Any]:
-        res = self.forward_request("POST", "/api/poller/control", json_body={"paused": bool(paused)}, timeout=15.0)
+        res = self.forward_request(
+            "POST",
+            "/api/poller/control",
+            json_body={"paused": bool(paused)},
+            timeout=15.0,
+            pull_after=True,
+        )
         with self._lock:
             self._cached_poller_snapshot = {
                 **self._cached_poller_snapshot,
                 "paused": bool(res.get("paused", paused)),
             }
+        self._persist_cached_runtime()
         self.wake()
         return res
 

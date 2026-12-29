@@ -1,23 +1,23 @@
 {
-  "latestVersion": "6.4.19",
-  "latestVersionCode": 6004019,
+  "latestVersion": "6.4.20",
+  "latestVersionCode": 6004020,
   "requiresDockerRebuild": false,
-  "summary": "新增可选跨云主从反向隧道加速架构（默认关闭不影响单机/NAS部署），支持海外主采集主动穿透同步至国内本地 SQLite 与亚秒级反向控制透传",
+  "summary": "跨云主从反向隧道加固：新增半开僵尸连接代次淘汰与断线指令重派、采集频率配置秒级缓存同步、报错瞬时推送及重启确定性水位握手",
   "highlights": [
-    "1. 新增可选隐藏环境变量跨云主从模式（UPSTREAM_URL / MIRROR_PUSH_URL），默认单机/NAS模式零影响",
-    "2. 支持海外主节点向国内镜像主动建立反向指令与增量同步通道，免除国内机房出站访问海外阻塞，彻底告别机房 405"
+    "1. 加固反向长轮询隧道：新增连接代次淘汰（防半开旧连接抢单）与未确认指令重连自动重派，待机零线程池开销",
+    "2. 修复镜像端修改动态采集配置后缓存延迟、主采集端报错瞬时告警同步、重启确定性水位短路及删单双重墓碑兜底"
   ],
   "files": {
-    "app.py": "c026d1ada01302d3ee2d4db26020cc8068202d12895528ef8f70ae2937d4132e",
+    "app.py": "00532a46eff42fd72ceb20412d172732225301106cfc87c45540b6173605dee9",
     "bootstrap.py": "452b84b939d9614e61da61692e7ec27152c7809d939810d40794162632a60798",
-    "db.py": "aa7c70396c4b22c93b72aacf413f171c7948bb98160dd2d7861a34980a31897f",
+    "db.py": "e4222dda8e21597204502890b34027b78dd23283d8aff56bda0e8a007afe8796",
     "guide.html": "1e850bfc2b17750a122c02c07aec5efdf39e26ffb72ec70a7a62cf9d6f2b4786",
     "leap_client.py": "7532a909769390cbf0f48bd08abd3cb6754d8da2a383605ae7995fadd6f41678",
-    "mirror_sync.py": "374b16eaaf333180b8fea6f1cfc2aa62bb551c1a6d5099aebd889811e0767d78",
+    "mirror_sync.py": "1975b4802d8cef9be2b415c41a787ef68faa9817f7db36bafcc3360fdec82b3c",
     "ota_updater.py": "b9a904ae67f7cedd1e2b7a783c74fcbcd9dc19df6713173e464e17a0b524da4c",
-    "poller.py": "fde8cede6ebec2c2b80532892231b6dcde73836b66585a7d2d6cad33ebce1db5",
+    "poller.py": "1f7ec26a348fd07f2bdcabcf4addb14bf6459e72ffdb5111d351cf86c0d805b1",
     "requirements.txt": "f4c72b7296154157c461f14c0784910ff8280e78112aebca2c3898c7e36a7a56",
-    "service.py": "a1cb12fd90b8aefd9c3848b606d983332f92b1f071b8568fdac7b503979fc1f2",
+    "service.py": "ec90974362a366ebb32eea09a6892ea5ac11c6a4643ca51ed4addc8be8cb4a94",
     "web_ui.py": "62653e0436b9690a226de5eb3173962c02f9253d0b33d48ff0f2e2faab240bc3"
   }
 }

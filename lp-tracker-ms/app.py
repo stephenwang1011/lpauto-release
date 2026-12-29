@@ -495,8 +495,22 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         return service.delete_trip(trip_id, is_mirror_hop=_is_mirror_hop(request))
 
     @app.post("/api/trips/{trip_id}/delete", dependencies=[Depends(require_secret)])
-    def api_delete_trip_post(trip_id: int, request: Request) -> Dict[str, Any]:
-        return service.delete_trip(trip_id, is_mirror_hop=_is_mirror_hop(request))
+    def api_delete_trip_post(
+        trip_id: int,
+        request: Request,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        fb_vin = str(payload.get("vin") or "").strip() if isinstance(payload, dict) else ""
+        try:
+            fb_start = int(payload.get("start_time_ms") or 0) if isinstance(payload, dict) else 0
+        except (TypeError, ValueError):
+            fb_start = 0
+        return service.delete_trip(
+            trip_id,
+            is_mirror_hop=_is_mirror_hop(request),
+            fallback_vin=fb_vin,
+            fallback_start_ms=fb_start,
+        )
 
     @app.get("/api/tracks", dependencies=[Depends(require_secret)])
     def api_tracks(
@@ -738,15 +752,23 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         wait_sec = max(0.0, min(wait_sec, 20.0))
 
         first_check = await asyncio.to_thread(service.mirror_manager.process_tunnel_acks_and_poll_work, body)
+        conn_gen = int(first_check.pop("_conn_gen", 0) or 0)
+        first_check.pop("superseded", None)
         if first_check.get("has_work") or wait_sec <= 0.0:
             return first_check
 
         deadline = time.monotonic() + wait_sec
         while time.monotonic() < deadline:
-            await asyncio.sleep(0.12)
-            polled = await asyncio.to_thread(service.mirror_manager.collect_pending_tunnel_work)
-            if polled.get("has_work"):
-                return polled
+            await asyncio.sleep(0.10)
+            state = service.mirror_manager.peek_tunnel_state(conn_gen)
+            if state == "superseded":
+                return {"ok": True, "has_work": False}
+            if state == "ready":
+                polled = await asyncio.to_thread(service.mirror_manager.collect_pending_tunnel_work, conn_gen)
+                if polled.pop("superseded", False):
+                    return {"ok": True, "has_work": False}
+                if polled.get("has_work"):
+                    return polled
         return {"ok": True, "has_work": False}
 
     @app.get("/api/sync/bootstrap", dependencies=[Depends(require_secret)])

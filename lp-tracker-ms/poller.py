@@ -2432,151 +2432,157 @@ class BackgroundTrackPoller:
                 "next_interval_sec": self.config.parked_interval_sec,
             }
         poll_out: Optional[Dict[str, Any]] = None
+        notify_error_transition = False
         with self._op_lock:
+            prev_err = self.last_error
             session = self.db.load_session()
             if session is None or not session.selected_vin or not session.new_auth:
                 self.last_error = "尚未导入零跑账号凭据"
                 idle_sec = resolve_parked_interval_sec(now_ms(), self.config)
-                return {"ok": False, "error": self.last_error, "next_interval_sec": idle_sec}
-
-            client = self._build_client(session)
-            t_req_start = time.monotonic()
-            try:
-                sample = client.fetch_telemetry()
-                http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
-                result = self.processor.process_sample(sample)
-                self._maybe_reverse_geocode_sample(sample, str(result.get("action") or ""), result.get("trip_id"))
-                base_interval = int(result["next_interval_sec"])
-                action_name = str(result.get("action") or "")
-                if action_name == "trip_completed" or not result.get("is_driving"):
-                    self._backfill_unnamed_trips_amap(sample.vin, max_trips=5)
-                    if session.old_auth:
-                        try:
-                            backfill_pending_trip_energy(client, self.db, sample.vin, max_items=5)
-                        except Exception:
-                            pass
-                scheduled_interval = self._apply_schedule_jitter(base_interval, action_name)
-                result = {
-                    **result,
-                    "base_interval_sec": base_interval,
-                    "next_interval_sec": scheduled_interval,
-                }
-                now_poll = now_ms()
-                diag_poll_ts = sample.received_at_ms if sample.received_at_ms > 0 else now_poll
-                self.last_poll_ms = now_poll
-                self.last_result = result
-                self.last_error = ""
-                self.consecutive_errors = 0
-                self.consecutive_waf_blocks = 0
-                self.next_interval_sec = scheduled_interval
-                full_note = self._compose_sample_diag_note(
-                    base_note=str(result.get("diag_note") or ""),
-                    sample=sample,
-                    is_driving=bool(result.get("is_driving")),
-                    trigger=trigger,
-                    http_ms=http_elapsed_ms,
-                )
-                self._record_diag_event(
-                    {
-                        "vin": sample.vin,
-                        "poll_ts_ms": diag_poll_ts,
-                        "sts_ts_ms": sample.ts_ms,
-                        "trip_id": result.get("trip_id"),
-                        "action": action_name,
-                        "reason_code": str(result.get("reason_code") or "NONE"),
-                        "gear": sample.gear,
-                        "speed_kmh": sample.speed_kmh,
-                        "vehicle_state": sample.vehicle_state,
-                        "locked": (1 if sample.locked else 0) if sample.locked is not None else None,
-                        "ac_on": (1 if sample.ac_on else 0) if sample.ac_on is not None else None,
-                        "charge_state": sample.charge_state,
-                        "mileage_km": sample.mileage_km,
-                        "soc": sample.soc,
-                        "fuel_soc": sample.fuel_soc,
-                        "has_gps": 1 if (sample.lat is not None and sample.lon is not None) else 0,
-                        "dist_prev_m": result.get("dist_prev_m"),
-                        "next_wait_sec": scheduled_interval,
-                        "note": full_note,
-                    },
-                    persist_to_db=(action_name != "parked_idle"),
-                )
-                poll_out = {"ok": True, **result}
-            except LeapApiError as exc:
-                http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
-                err_ts = now_ms()
-                self.last_poll_ms = err_ts
-                self.consecutive_errors += 1
-                self.last_error = str(exc)
-                err_low = self.last_error.lower()
-                is_waf_block = exc.http_status == 405 or (
-                    exc.http_status == 403 and ("aliyun_waf" in err_low or "waf" in err_low)
-                )
-                if is_waf_block:
-                    self.consecutive_waf_blocks += 1
-                    if self.consecutive_waf_blocks == 1:
-                        backoff = 120
-                        err_reason = "API_ERROR"
-                    elif self.consecutive_waf_blocks == 2:
-                        backoff = 300
-                        err_reason = "API_ERROR"
-                    elif self.consecutive_waf_blocks == 3:
-                        backoff = apply_poll_jitter(1800, 0.15, rand_fn=self._rand_fn)
-                        err_reason = "WAF_CIRCUIT_BREAKER"
-                    else:
-                        backoff = apply_poll_jitter(3600, 0.15, rand_fn=self._rand_fn)
-                        err_reason = "WAF_CIRCUIT_BREAKER"
-                else:
+                notify_error_transition = self.last_error != prev_err
+                poll_out = {"ok": False, "error": self.last_error, "next_interval_sec": idle_sec}
+            else:
+                client = self._build_client(session)
+                t_req_start = time.monotonic()
+                try:
+                    sample = client.fetch_telemetry()
+                    http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
+                    result = self.processor.process_sample(sample)
+                    self._maybe_reverse_geocode_sample(sample, str(result.get("action") or ""), result.get("trip_id"))
+                    base_interval = int(result["next_interval_sec"])
+                    action_name = str(result.get("action") or "")
+                    if action_name == "trip_completed" or not result.get("is_driving"):
+                        self._backfill_unnamed_trips_amap(sample.vin, max_trips=5)
+                        if session.old_auth:
+                            try:
+                                backfill_pending_trip_energy(client, self.db, sample.vin, max_items=5)
+                            except Exception:
+                                pass
+                    scheduled_interval = self._apply_schedule_jitter(base_interval, action_name)
+                    result = {
+                        **result,
+                        "base_interval_sec": base_interval,
+                        "next_interval_sec": scheduled_interval,
+                    }
+                    now_poll = now_ms()
+                    diag_poll_ts = sample.received_at_ms if sample.received_at_ms > 0 else now_poll
+                    self.last_poll_ms = now_poll
+                    self.last_result = result
+                    self.last_error = ""
+                    self.consecutive_errors = 0
                     self.consecutive_waf_blocks = 0
+                    self.next_interval_sec = scheduled_interval
+                    notify_error_transition = bool(prev_err)
+                    full_note = self._compose_sample_diag_note(
+                        base_note=str(result.get("diag_note") or ""),
+                        sample=sample,
+                        is_driving=bool(result.get("is_driving")),
+                        trigger=trigger,
+                        http_ms=http_elapsed_ms,
+                    )
+                    self._record_diag_event(
+                        {
+                            "vin": sample.vin,
+                            "poll_ts_ms": diag_poll_ts,
+                            "sts_ts_ms": sample.ts_ms,
+                            "trip_id": result.get("trip_id"),
+                            "action": action_name,
+                            "reason_code": str(result.get("reason_code") or "NONE"),
+                            "gear": sample.gear,
+                            "speed_kmh": sample.speed_kmh,
+                            "vehicle_state": sample.vehicle_state,
+                            "locked": (1 if sample.locked else 0) if sample.locked is not None else None,
+                            "ac_on": (1 if sample.ac_on else 0) if sample.ac_on is not None else None,
+                            "charge_state": sample.charge_state,
+                            "mileage_km": sample.mileage_km,
+                            "soc": sample.soc,
+                            "fuel_soc": sample.fuel_soc,
+                            "has_gps": 1 if (sample.lat is not None and sample.lon is not None) else 0,
+                            "dist_prev_m": result.get("dist_prev_m"),
+                            "next_wait_sec": scheduled_interval,
+                            "note": full_note,
+                        },
+                        persist_to_db=(action_name != "parked_idle"),
+                    )
+                    poll_out = {"ok": True, **result}
+                except LeapApiError as exc:
+                    http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
+                    err_ts = now_ms()
+                    self.last_poll_ms = err_ts
+                    self.consecutive_errors += 1
+                    self.last_error = str(exc)
+                    notify_error_transition = self.last_error != prev_err
+                    err_low = self.last_error.lower()
+                    is_waf_block = exc.http_status == 405 or (
+                        exc.http_status == 403 and ("aliyun_waf" in err_low or "waf" in err_low)
+                    )
+                    if is_waf_block:
+                        self.consecutive_waf_blocks += 1
+                        if self.consecutive_waf_blocks == 1:
+                            backoff = 120
+                            err_reason = "API_ERROR"
+                        elif self.consecutive_waf_blocks == 2:
+                            backoff = 300
+                            err_reason = "API_ERROR"
+                        elif self.consecutive_waf_blocks == 3:
+                            backoff = apply_poll_jitter(1800, 0.15, rand_fn=self._rand_fn)
+                            err_reason = "WAF_CIRCUIT_BREAKER"
+                        else:
+                            backoff = apply_poll_jitter(3600, 0.15, rand_fn=self._rand_fn)
+                            err_reason = "WAF_CIRCUIT_BREAKER"
+                    else:
+                        self.consecutive_waf_blocks = 0
+                        backoff = min(300, 30 * (2 ** min(self.consecutive_errors - 1, 3)))
+                        err_reason = "API_ERROR"
+                    self.next_interval_sec = backoff
+                    cur_act = self.db.get_active_trip(session.selected_vin)
+                    trig_prefix = f"trig={trigger[:20]}," if (trigger and trigger != "timer") else ""
+                    self._record_diag_event(
+                        {
+                            "vin": session.selected_vin,
+                            "poll_ts_ms": err_ts,
+                            "sts_ts_ms": None,
+                            "trip_id": cur_act.get("id") if cur_act else None,
+                            "action": "api_error",
+                            "reason_code": err_reason,
+                            "has_gps": 0,
+                            "next_wait_sec": backoff,
+                            "note": f"{trig_prefix}http={http_elapsed_ms}ms,err={self.last_error[:110]}",
+                        },
+                        persist_to_db=True,
+                    )
+                    poll_out = {"ok": False, "error": self.last_error, "next_interval_sec": backoff}
+                except Exception as exc:
+                    http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
+                    err_ts = now_ms()
+                    self.last_poll_ms = err_ts
+                    self.consecutive_errors += 1
+                    self.last_error = f"采样异常: {type(exc).__name__}"
+                    notify_error_transition = self.last_error != prev_err
                     backoff = min(300, 30 * (2 ** min(self.consecutive_errors - 1, 3)))
-                    err_reason = "API_ERROR"
-                self.next_interval_sec = backoff
-                cur_act = self.db.get_active_trip(session.selected_vin)
-                trig_prefix = f"trig={trigger[:20]}," if (trigger and trigger != "timer") else ""
-                self._record_diag_event(
-                    {
-                        "vin": session.selected_vin,
-                        "poll_ts_ms": err_ts,
-                        "sts_ts_ms": None,
-                        "trip_id": cur_act.get("id") if cur_act else None,
-                        "action": "api_error",
-                        "reason_code": err_reason,
-                        "has_gps": 0,
-                        "next_wait_sec": backoff,
-                        "note": f"{trig_prefix}http={http_elapsed_ms}ms,err={self.last_error[:110]}",
-                    },
-                    persist_to_db=True,
-                )
-                return {"ok": False, "error": self.last_error, "next_interval_sec": backoff}
-            except Exception as exc:
-                http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
-                err_ts = now_ms()
-                self.last_poll_ms = err_ts
-                self.consecutive_errors += 1
-                self.last_error = f"采样异常: {type(exc).__name__}"
-                backoff = min(300, 30 * (2 ** min(self.consecutive_errors - 1, 3)))
-                self.next_interval_sec = backoff
-                cur_act = self.db.get_active_trip(session.selected_vin)
-                trig_prefix = f"trig={trigger[:20]}," if (trigger and trigger != "timer") else ""
-                self._record_diag_event(
-                    {
-                        "vin": session.selected_vin,
-                        "poll_ts_ms": err_ts,
-                        "sts_ts_ms": None,
-                        "trip_id": cur_act.get("id") if cur_act else None,
-                        "action": "api_error",
-                        "reason_code": "API_ERROR",
-                        "has_gps": 0,
-                        "next_wait_sec": backoff,
-                        "note": f"{trig_prefix}http={http_elapsed_ms}ms,{self.last_error[:110]}",
-                    },
-                    persist_to_db=True,
-                )
-                return {"ok": False, "error": self.last_error, "next_interval_sec": backoff}
+                    self.next_interval_sec = backoff
+                    cur_act = self.db.get_active_trip(session.selected_vin)
+                    trig_prefix = f"trig={trigger[:20]}," if (trigger and trigger != "timer") else ""
+                    self._record_diag_event(
+                        {
+                            "vin": session.selected_vin,
+                            "poll_ts_ms": err_ts,
+                            "sts_ts_ms": None,
+                            "trip_id": cur_act.get("id") if cur_act else None,
+                            "action": "api_error",
+                            "reason_code": "API_ERROR",
+                            "has_gps": 0,
+                            "next_wait_sec": backoff,
+                            "note": f"{trig_prefix}http={http_elapsed_ms}ms,{self.last_error[:110]}",
+                        },
+                        persist_to_db=True,
+                    )
+                    poll_out = {"ok": False, "error": self.last_error, "next_interval_sec": backoff}
         if poll_out is not None:
             cb = self._on_poll_completed
             if cb is not None:
                 try:
-                    cb(poll_out)
+                    cb({**poll_out, "_error_changed": notify_error_transition})
                 except Exception:
                     pass
             return poll_out

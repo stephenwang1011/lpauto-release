@@ -22,8 +22,8 @@ from mirror_sync import (
 from ota_updater import OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfigValidationError
 
-TRACKER_SERVICE_VERSION = "6.4.19"
-TRACKER_SERVICE_VERSION_CODE = 6_004_019
+TRACKER_SERVICE_VERSION = "6.4.20"
+TRACKER_SERVICE_VERSION_CODE = 6_004_020
 WEB_AUTH_COOKIE_NAME = "lp_tracker_session"
 WEB_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 3600
 
@@ -361,14 +361,26 @@ class TrackerService:
     def get_poller_config(self, is_mirror_hop: bool = False) -> Dict[str, Any]:
         if self.mirror_manager is not None:
             self._guard_mirror_hop(is_mirror_hop)
-            return self.mirror_manager.forward_request("GET", "/api/poller/config", timeout=15.0)
+            res = self.mirror_manager.forward_request("GET", "/api/poller/config", timeout=15.0)
+            if isinstance(res.get("config"), dict):
+                self.mirror_manager.update_cached_poller_config(res["config"])
+            return res
         return {"ok": True, "config": self.poller.get_config_snapshot()}
 
     def update_poller_config(self, payload: Dict[str, Any], is_mirror_hop: bool = False) -> Dict[str, Any]:
         if self.mirror_manager is not None:
             self._guard_mirror_hop(is_mirror_hop)
             try:
-                return self.mirror_manager.forward_request("POST", "/api/poller/config", json_body=payload, timeout=15.0)
+                res = self.mirror_manager.forward_request(
+                    "POST",
+                    "/api/poller/config",
+                    json_body=payload,
+                    timeout=15.0,
+                    pull_after=True,
+                )
+                if isinstance(res.get("config"), dict):
+                    self.mirror_manager.update_cached_poller_config(res["config"])
+                return res
             except UpstreamProxyError as exc:
                 if exc.status_code == 400:
                     raise PollerConfigValidationError(str(exc)) from exc
@@ -569,10 +581,26 @@ class TrackerService:
             "tracks": tracks_map,
         }
 
-    def delete_trip(self, trip_id: int, is_mirror_hop: bool = False) -> Dict[str, Any]:
-        deleted = self.db.delete_trip(trip_id)
+    def delete_trip(
+        self,
+        trip_id: int,
+        is_mirror_hop: bool = False,
+        fallback_vin: str = "",
+        fallback_start_ms: int = 0,
+    ) -> Dict[str, Any]:
+        t_vin = (fallback_vin or "").strip()
+        s_ms = max(0, int(fallback_start_ms or 0))
         if self.mirror_manager is not None and not is_mirror_hop:
-            self.mirror_manager.enqueue_upstream_mutation("delete_trip", {"trip_id": int(trip_id)})
+            existing_row = self.db.get_trip_by_id(int(trip_id))
+            if isinstance(existing_row, dict):
+                t_vin = t_vin or str(existing_row.get("vin") or "").strip()
+                s_ms = s_ms or int(existing_row.get("start_time_ms") or 0)
+        deleted = self.db.delete_trip(trip_id, fallback_vin=t_vin, fallback_start_ms=s_ms)
+        if self.mirror_manager is not None and not is_mirror_hop:
+            self.mirror_manager.enqueue_upstream_mutation(
+                "delete_trip",
+                {"trip_id": int(trip_id), "vin": t_vin, "start_time_ms": s_ms},
+            )
         return {"ok": True, "deleted": deleted, "trip_id": trip_id}
 
     def import_trips_archive(
@@ -1090,7 +1118,7 @@ class TrackerService:
         sess_dict, sess_ms = self.db.get_session_with_meta()
         sess_sync = {"session": sess_dict, "updated_at_ms": sess_ms} if (sess_dict and sess_ms > 0) else None
 
-        if known_rev > 0 and known_rev == cur_rev:
+        if (known_rev > 0 and known_rev == cur_rev) or self.db.is_mirror_caught_up_at_boot(cursors):
             return {
                 "ok": True,
                 "up_to_date": True,
@@ -1169,8 +1197,10 @@ class TrackerService:
     def _execute_local_outbox_for_tunnel(self, op: str, body: Dict[str, Any]) -> None:
         if op == "delete_trip":
             tid = int(body.get("trip_id") or 0)
-            if tid > 0:
-                self.delete_trip(tid, is_mirror_hop=True)
+            fb_vin = str(body.get("vin") or "").strip()
+            fb_start = int(body.get("start_time_ms") or 0)
+            if tid > 0 or (fb_vin and fb_start > 0):
+                self.delete_trip(tid, is_mirror_hop=True, fallback_vin=fb_vin, fallback_start_ms=fb_start)
         elif op == "sync_charge_ledger":
             self.sync_charge_ledger(
                 vin=body.get("vin"),

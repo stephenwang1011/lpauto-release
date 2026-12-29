@@ -556,6 +556,8 @@ class TrackerDatabase:
         self._session_cache_updated_ms: int = 0
         self._session_cache_gen: int = 0
         self._data_revision: int = now_ms()
+        self._writes_since_boot: int = 0
+        self._boot_cursor_ceiling: Optional[Dict[str, int]] = None
         self._on_data_mutated: Optional[Callable[[str, int], None]] = None
         self._meta_cache: Dict[str, str] = {}
         self._meta_cache_gen: Dict[str, int] = {}
@@ -605,6 +607,7 @@ class TrackerDatabase:
     def _bump_revision(self, domain: str = "data") -> int:
         cb: Optional[Callable[[str, int], None]] = None
         with self._lock:
+            self._writes_since_boot += 1
             self._data_revision = max(self._data_revision + 1, now_ms())
             rev = self._data_revision
             cb = self._on_data_mutated
@@ -789,6 +792,94 @@ class TrackerDatabase:
         self.repair_zero_distance_short_trips()
         self.repair_missing_parked_drains_from_trips()
         self.repair_missing_piecewise_fuel_ledgers()
+        self._refresh_deterministic_boot_revision()
+
+    def _refresh_deterministic_boot_revision(self) -> None:
+        """启动建表完成后一次性缓存各业务表最高水位上限，使容器重启后若无新数据写入可与镜像端持久化游标纯内存比对短路（0 多余增量查询）。"""
+        def _exec(conn: Any) -> Dict[str, int]:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT
+                    COALESCE((SELECT MAX(updated_at_ms) FROM trips), 0) AS t_ms,
+                    COALESCE((SELECT MAX(id) FROM trips WHERE updated_at_ms = (SELECT MAX(updated_at_ms) FROM trips)), 0) AS t_tie,
+                    COALESCE((SELECT MAX(id) FROM track_points), 0) AS p_id,
+                    COALESCE((SELECT MAX(deleted_at_ms) FROM deleted_trips), 0) AS del_ms,
+                    COALESCE((SELECT MAX(start_time_ms) FROM deleted_trips WHERE deleted_at_ms = (SELECT MAX(deleted_at_ms) FROM deleted_trips)), 0) AS del_tie,
+                    COALESCE((SELECT MAX(created_at_ms) FROM parked_drain_logs), 0) AS dr_ms,
+                    COALESCE((SELECT MAX(id) FROM parked_drain_logs WHERE created_at_ms = (SELECT MAX(created_at_ms) FROM parked_drain_logs)), 0) AS dr_tie,
+                    COALESCE((SELECT MAX(ts_ms) FROM vehicle_health_snapshots), 0) AS hs_ms,
+                    COALESCE((SELECT MAX(id) FROM vehicle_health_snapshots WHERE ts_ms = (SELECT MAX(ts_ms) FROM vehicle_health_snapshots)), 0) AS hs_tie,
+                    COALESCE((SELECT MAX(updated_at_ms) FROM vehicle_profiles), 0) AS vp_ms,
+                    COALESCE((SELECT MAX(updated_at_ms) FROM charge_cycles), 0) AS cc_ms,
+                    COALESCE((SELECT MAX(updated_at_ms) FROM charge_anchors), 0) AS ca_ms,
+                    COALESCE((SELECT MAX(updated_at_ms) FROM charge_price_configs), 0) AS cp_ms,
+                    COALESCE((SELECT MAX(updated_at_ms) FROM leap_session), 0) AS ls_ms
+                """
+            )
+            r = cur.fetchone()
+            cur.close()
+            if not r:
+                return {}
+            aux_ms = max(
+                int(r["vp_ms"] or 0),
+                int(r["cc_ms"] or 0),
+                int(r["ca_ms"] or 0),
+                int(r["cp_ms"] or 0),
+            )
+            return {
+                "trips_updated_ms": int(r["t_ms"] or 0),
+                "trips_tie_id": int(r["t_tie"] or 0),
+                "last_point_id": int(r["p_id"] or 0),
+                "deleted_since_ms": int(r["del_ms"] or 0),
+                "deleted_tie_start_ms": int(r["del_tie"] or 0),
+                "drains_since_ms": int(r["dr_ms"] or 0),
+                "drains_tie_id": int(r["dr_tie"] or 0),
+                "health_since_ms": int(r["hs_ms"] or 0),
+                "health_tie_id": int(r["hs_tie"] or 0),
+                "aux_since_ms": aux_ms,
+                "session_ms": int(r["ls_ms"] or 0),
+            }
+
+        try:
+            ceil = self._run_with_retry(_exec)
+            if ceil:
+                max_ts = max(ceil.values())
+                with self._lock:
+                    self._boot_cursor_ceiling = ceil
+                    self._writes_since_boot = 0
+                    if max_ts > 0:
+                        self._data_revision = max_ts
+        except Exception:
+            pass
+
+    def is_mirror_caught_up_at_boot(self, cursors: Optional[Dict[str, Any]]) -> bool:
+        """纯内存判定镜像端上报的持久化游标是否已覆盖本库启动时的全部数据水位（0 数据库查询）。"""
+        if not isinstance(cursors, dict):
+            return False
+        with self._lock:
+            if self._writes_since_boot > 0 or not self._boot_cursor_ceiling:
+                return False
+            ceil = self._boot_cursor_ceiling
+        has_any_server_data = any(
+            ceil[k] > 0
+            for k in ("trips_updated_ms", "last_point_id", "deleted_since_ms", "drains_since_ms", "health_since_ms", "aux_since_ms")
+        )
+        if not has_any_server_data:
+            return False
+        composite_pairs = (
+            ("trips_updated_ms", "trips_tie_id"),
+            ("deleted_since_ms", "deleted_tie_start_ms"),
+            ("drains_since_ms", "drains_tie_id"),
+            ("health_since_ms", "health_tie_id"),
+        )
+        for ms_k, tie_k in composite_pairs:
+            if (int(cursors.get(ms_k) or 0), int(cursors.get(tie_k) or 0)) < (ceil[ms_k], ceil[tie_k]):
+                return False
+        for key in ("last_point_id", "aux_since_ms"):
+            if int(cursors.get(key) or 0) < ceil[key]:
+                return False
+        return True
 
     def repair_missing_piecewise_fuel_ledgers(self) -> int:
         """启动时对存在途中加油跳升（end_fuel_soc - start_fuel_soc >= 3.0）且尚未回填分段油耗的已完成行程做一次轻量幂等回填。"""
@@ -1751,19 +1842,44 @@ class TrackerDatabase:
             self._stats_cache.clear()
         self._bump_revision("trips")
 
-    def delete_trip(self, trip_id: int) -> bool:
+    def delete_trip(
+        self,
+        trip_id: int,
+        fallback_vin: str = "",
+        fallback_start_ms: int = 0,
+    ) -> bool:
         tid = int(trip_id)
+        fb_vin = (fallback_vin or "").strip()
+        fb_start = max(0, int(fallback_start_ms or 0))
         ts_now = now_ms()
 
-        def _exec(conn: Any) -> bool:
+        def _exec(conn: Any) -> Tuple[bool, bool]:
             cur = conn.cursor()
             cur.execute(self._sql("SELECT vin, start_time_ms FROM trips WHERE id = %s"), (tid,))
             row = cur.fetchone()
             t_vin = str(row["vin"] or "").strip() if row else ""
             s_ms = int(row["start_time_ms"] or 0) if row else 0
-            cur.execute(self._sql("DELETE FROM trips WHERE id = %s"), (tid,))
-            deleted = cur.rowcount > 0
-            if deleted and t_vin and s_ms > 0:
+            deleted = False
+            row_matches_target = True
+            if row is not None and fb_vin and fb_start > 0:
+                row_matches_target = (t_vin == fb_vin) and (abs(s_ms - fb_start) <= 90_000)
+            if row is not None and row_matches_target:
+                cur.execute(self._sql("DELETE FROM trips WHERE id = %s"), (tid,))
+                deleted = cur.rowcount > 0
+            else:
+                t_vin = ""
+                s_ms = 0
+            if (not deleted) and fb_vin and fb_start > 0:
+                cur.execute(
+                    self._sql("DELETE FROM trips WHERE vin = %s AND ABS(start_time_ms - %s) <= 1000"),
+                    (fb_vin, fb_start),
+                )
+                if cur.rowcount > 0:
+                    deleted = True
+            eff_vin = t_vin or fb_vin
+            eff_start = s_ms if s_ms > 0 else fb_start
+            tomb_written = False
+            if (deleted or (fb_vin and fb_start > 0)) and eff_vin and eff_start > 0:
                 cur.execute(
                     self._sql(
                         """
@@ -1773,8 +1889,9 @@ class TrackerDatabase:
                             deleted_at_ms = EXCLUDED.deleted_at_ms
                         """
                     ),
-                    (t_vin, s_ms, ts_now),
+                    (eff_vin, eff_start, ts_now),
                 )
+                tomb_written = True
                 cur.execute(
                     self._sql(
                         """
@@ -1787,22 +1904,25 @@ class TrackerDatabase:
                         )
                         """
                     ),
-                    (t_vin, t_vin),
+                    (eff_vin, eff_vin),
                 )
             cur.close()
-            return deleted
+            return deleted, tomb_written
 
         with self._write_lock:
-            deleted = self._run_with_retry(_exec)
+            deleted, tomb_written = self._run_with_retry(_exec)
         if deleted:
             self._invalidate_stats_cache()
         with self._lock:
             self._last_point_by_trip_id.pop(tid, None)
-            for k, v in list(self._active_trip_by_vin.items()):
-                if v is not None and int(v.get("id") or 0) == tid:
-                    self._active_trip_by_vin.pop(k, None)
+            if deleted:
+                self._active_trip_by_vin.clear()
+            else:
+                for k, v in list(self._active_trip_by_vin.items()):
+                    if v is not None and int(v.get("id") or 0) == tid:
+                        self._active_trip_by_vin.pop(k, None)
             self._stats_cache.clear()
-        if deleted:
+        if deleted or tomb_written:
             self._bump_revision("trips")
         return deleted
 
