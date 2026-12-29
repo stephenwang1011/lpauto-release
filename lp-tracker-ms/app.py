@@ -36,6 +36,12 @@ from pydantic import BaseModel
 
 from db import TrackerDatabase, normalize_database_url
 from leap_client import LeapApiError
+from mirror_sync import (
+    MIRROR_HOP_HEADER,
+    MirrorLoopError,
+    MirrorRoleConfig,
+    UpstreamProxyError,
+)
 from ota_updater import EXIT_CODE_OTA_RESTART, OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfig, PollerConfigValidationError
 from service import (
@@ -227,7 +233,7 @@ class _SecurityAndBodyLimitMiddleware:
         path = str(scope.get("path") or "")
         max_bytes = (
             MAX_ARCHIVE_IMPORT_BODY_BYTES
-            if path.endswith("/api/backup/import-trips")
+            if path.endswith(("/api/backup/import-trips", "/api/mirror/push"))
             else MAX_DEFAULT_REQUEST_BODY_BYTES
         )
 
@@ -361,6 +367,18 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
     app.add_middleware(GZipMiddleware, minimum_size=500)
     app.add_middleware(_SecurityAndBodyLimitMiddleware, service=service)
 
+    @app.exception_handler(MirrorLoopError)
+    def _handle_mirror_loop(_request: Request, exc: MirrorLoopError) -> JSONResponse:
+        return JSONResponse(status_code=508, content={"detail": str(exc)})
+
+    @app.exception_handler(UpstreamProxyError)
+    def _handle_upstream_proxy_err(_request: Request, exc: UpstreamProxyError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    def _is_mirror_hop(request: Request) -> bool:
+        raw = (request.headers.get(MIRROR_HOP_HEADER) or "").strip()
+        return bool(raw) and raw != "0"
+
     def require_secret(
         request: Request,
         x_tracker_secret: Optional[str] = Header(default=None),
@@ -471,12 +489,12 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         return service.list_trips(vin=vin, limit=limit, before_start_ms=before_start_ms)
 
     @app.delete("/api/trips/{trip_id}", dependencies=[Depends(require_secret)])
-    def api_delete_trip(trip_id: int) -> Dict[str, Any]:
-        return service.delete_trip(trip_id)
+    def api_delete_trip(trip_id: int, request: Request) -> Dict[str, Any]:
+        return service.delete_trip(trip_id, is_mirror_hop=_is_mirror_hop(request))
 
     @app.post("/api/trips/{trip_id}/delete", dependencies=[Depends(require_secret)])
-    def api_delete_trip_post(trip_id: int) -> Dict[str, Any]:
-        return service.delete_trip(trip_id)
+    def api_delete_trip_post(trip_id: int, request: Request) -> Dict[str, Any]:
+        return service.delete_trip(trip_id, is_mirror_hop=_is_mirror_hop(request))
 
     @app.get("/api/tracks", dependencies=[Depends(require_secret)])
     def api_tracks(
@@ -497,39 +515,47 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         )
 
     @app.post("/api/session/import", dependencies=[Depends(require_secret)])
-    def api_import_session(req: ImportSessionRequest) -> Dict[str, Any]:
+    def api_import_session(req: ImportSessionRequest, request: Request) -> Dict[str, Any]:
         try:
-            return service.import_session(req.raw_auth, phone=req.phone, vin=req.vin)
+            return service.import_session(
+                req.raw_auth,
+                phone=req.phone,
+                vin=req.vin,
+                is_mirror_hop=_is_mirror_hop(request),
+            )
         except (ValueError, LeapApiError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/session/clear", dependencies=[Depends(require_secret)])
-    def api_clear_session() -> Dict[str, Any]:
-        return service.clear_session()
+    def api_clear_session(request: Request) -> Dict[str, Any]:
+        return service.clear_session(is_mirror_hop=_is_mirror_hop(request))
 
     @app.post("/api/poll/once", dependencies=[Depends(require_secret)])
-    def api_poll_once() -> Dict[str, Any]:
-        return service.poller.poll_once(trigger="api_once")
+    def api_poll_once(request: Request) -> Dict[str, Any]:
+        return service.poll_once(is_mirror_hop=_is_mirror_hop(request))
 
     @app.post("/api/poller/control", dependencies=[Depends(require_secret)])
-    def api_poller_control(req: PollerControlRequest) -> Dict[str, Any]:
-        service.poller.set_paused(req.paused)
-        return {"ok": True, "paused": service.poller.is_paused()}
+    def api_poller_control(req: PollerControlRequest, request: Request) -> Dict[str, Any]:
+        return service.set_poller_paused(req.paused, is_mirror_hop=_is_mirror_hop(request))
 
     @app.get("/api/poller/config", dependencies=[Depends(require_secret)])
-    def api_get_poller_config() -> Dict[str, Any]:
-        return service.get_poller_config()
+    def api_get_poller_config(request: Request) -> Dict[str, Any]:
+        return service.get_poller_config(is_mirror_hop=_is_mirror_hop(request))
 
     @app.post("/api/poller/config", dependencies=[Depends(require_secret)])
-    def api_update_poller_config(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def api_update_poller_config(payload: Dict[str, Any], request: Request) -> Dict[str, Any]:
         try:
-            return service.update_poller_config(payload)
+            return service.update_poller_config(payload, is_mirror_hop=_is_mirror_hop(request))
         except PollerConfigValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/poller/boost", dependencies=[Depends(require_secret)])
-    def api_poller_boost(req: PollerBoostRequest) -> Dict[str, Any]:
-        return service.poller.activate_boost(duration_sec=req.duration_sec, reason=req.reason)
+    def api_poller_boost(req: PollerBoostRequest, request: Request) -> Dict[str, Any]:
+        return service.activate_poller_boost(
+            duration_sec=req.duration_sec,
+            reason=req.reason,
+            is_mirror_hop=_is_mirror_hop(request),
+        )
 
     @app.get("/api/charge-ledger", dependencies=[Depends(require_secret)])
     def api_get_charge_ledger(
@@ -539,7 +565,7 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         return service.get_charge_ledger(vin=vin, limit=limit)
 
     @app.post("/api/charge-ledger/sync", dependencies=[Depends(require_secret)])
-    def api_sync_charge_ledger(req: ChargeLedgerSyncRequest) -> Dict[str, Any]:
+    def api_sync_charge_ledger(req: ChargeLedgerSyncRequest, request: Request) -> Dict[str, Any]:
         try:
             return service.sync_charge_ledger(
                 vin=req.vin,
@@ -547,22 +573,31 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
                 cycles=req.cycles,
                 pricing=req.pricing,
                 limit=req.limit,
+                is_mirror_hop=_is_mirror_hop(request),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/trips/locations", dependencies=[Depends(require_secret)])
-    def api_update_trip_locations(req: TripLocationsUpdateRequest) -> Dict[str, Any]:
-        return service.update_trip_locations(vin=req.vin, items=req.items)
+    def api_update_trip_locations(req: TripLocationsUpdateRequest, request: Request) -> Dict[str, Any]:
+        return service.update_trip_locations(
+            vin=req.vin,
+            items=req.items,
+            is_mirror_hop=_is_mirror_hop(request),
+        )
 
     @app.get("/api/vehicle-profile", dependencies=[Depends(require_secret)])
     def api_get_vehicle_profile(vin: Optional[str] = Query(default=None)) -> Dict[str, Any]:
         return service.get_vehicle_profile(vin=vin)
 
     @app.post("/api/vehicle-profile/sync", dependencies=[Depends(require_secret)])
-    def api_sync_vehicle_profile(req: VehicleProfileSyncRequest) -> Dict[str, Any]:
+    def api_sync_vehicle_profile(req: VehicleProfileSyncRequest, request: Request) -> Dict[str, Any]:
         try:
-            return service.sync_vehicle_profile(vin=req.vin, profile=req.profile)
+            return service.sync_vehicle_profile(
+                vin=req.vin,
+                profile=req.profile,
+                is_mirror_hop=_is_mirror_hop(request),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -582,25 +617,40 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
 
     @app.get("/api/energy-composition", dependencies=[Depends(require_secret)])
     def api_query_energy_composition(
+        request: Request,
         begin_time: int = Query(..., ge=1),
         end_time: int = Query(..., ge=1),
         vin: Optional[str] = Query(default=None),
     ) -> Dict[str, Any]:
         try:
-            return service.query_energy_composition(begin_time=begin_time, end_time=end_time, vin=vin)
+            return service.query_energy_composition(
+                begin_time=begin_time,
+                end_time=end_time,
+                vin=vin,
+                is_mirror_hop=_is_mirror_hop(request),
+            )
         except (ValueError, LeapApiError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/trips/backfill-ec", dependencies=[Depends(require_secret)])
-    def api_backfill_trip_ec(req: TripEcBackfillRequest) -> Dict[str, Any]:
-        return service.backfill_trip_energy_composition(vin=req.vin or None, limit=req.limit)
+    def api_backfill_trip_ec(req: TripEcBackfillRequest, request: Request) -> Dict[str, Any]:
+        return service.backfill_trip_energy_composition(
+            vin=req.vin or None,
+            limit=req.limit,
+            is_mirror_hop=_is_mirror_hop(request),
+        )
 
     @app.post("/api/trips/update-ec", dependencies=[Depends(require_secret)])
-    def api_update_trip_ec(req: TripEcUpdateRequest) -> Dict[str, Any]:
-        return service.update_trip_energy_breakdowns(vin=req.vin, items=req.items)
+    def api_update_trip_ec(req: TripEcUpdateRequest, request: Request) -> Dict[str, Any]:
+        return service.update_trip_energy_breakdowns(
+            vin=req.vin,
+            items=req.items,
+            is_mirror_hop=_is_mirror_hop(request),
+        )
 
     @app.get("/api/diag/logs", dependencies=[Depends(require_secret)])
     def api_query_diag_logs(
+        request: Request,
         trip_id: Optional[int] = Query(default=None, ge=1),
         vin: Optional[str] = Query(default=None),
         start_ms: Optional[int] = Query(default=None, ge=1),
@@ -617,12 +667,13 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
             hours=hours,
             abnormal_only=abnormal_only,
             limit=limit,
+            is_mirror_hop=_is_mirror_hop(request),
         )
 
     @app.post("/api/diag/clear", dependencies=[Depends(require_secret)])
-    def api_clear_diag_logs(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def api_clear_diag_logs(request: Request, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         raw_vin = str(payload.get("vin") or "").strip() if isinstance(payload, dict) else ""
-        return service.clear_diag_logs(vin=raw_vin or None)
+        return service.clear_diag_logs(vin=raw_vin or None, is_mirror_hop=_is_mirror_hop(request))
 
     @app.get("/api/ota/status", dependencies=[Depends(require_secret)])
     def api_get_ota_status() -> Dict[str, Any]:
@@ -638,13 +689,11 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         return service.update_ota_config(enabled=req.enabled)
 
     @app.post("/api/diag/gateway-probe", dependencies=[Depends(require_secret)])
-    def api_gateway_probe() -> Dict[str, Any]:
-        from leap_client import LeapClient
-
-        return LeapClient.probe_gateway_reachability()
+    def api_gateway_probe(request: Request) -> Dict[str, Any]:
+        return service.probe_gateway_reachability(is_mirror_hop=_is_mirror_hop(request))
 
     @app.post("/api/backup/import-trips", dependencies=[Depends(require_secret)])
-    def api_import_trips_archive(payload: Dict[str, Any]) -> Dict[str, Any]:
+    def api_import_trips_archive(request: Request, payload: Dict[str, Any]) -> Dict[str, Any]:
         raw_trips = payload.get("trips") if isinstance(payload, dict) else None
         raw_health = payload.get("health_snapshots") if isinstance(payload, dict) else None
         if not isinstance(raw_trips, list):
@@ -652,7 +701,28 @@ def build_fastapi_app(service: TrackerService) -> FastAPI:
         return service.import_trips_archive(
             trips=raw_trips,
             health_snapshots=raw_health if isinstance(raw_health, list) else None,
+            is_mirror_hop=_is_mirror_hop(request),
         )
+
+    @app.post("/api/mirror/pull", dependencies=[Depends(require_secret)])
+    def api_mirror_pull(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return service.handle_mirror_pull(payload)
+
+    @app.post("/api/mirror/push", dependencies=[Depends(require_secret)])
+    def api_mirror_push(payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not service.is_mirror_mode:
+            raise HTTPException(status_code=409, detail="target_not_in_mirror_mode")
+        try:
+            return service.handle_mirror_push(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/mirror/sync-session", dependencies=[Depends(require_secret)])
+    def api_mirror_sync_session(payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            return service.handle_mirror_sync_session(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/sync/bootstrap", dependencies=[Depends(require_secret)])
     def api_get_sync_bootstrap(
@@ -702,14 +772,25 @@ def create_runtime() -> Tuple[FastAPI, BackgroundTrackPoller]:
     logger.info("Initializing LeapAuto tracker database schema...")
     db = TrackerDatabase(database_url=database_url, api_secret=api_secret)
     db.init_schema()
-    poller = BackgroundTrackPoller(db=db, config=PollerConfig.from_env())
+    mirror_cfg = MirrorRoleConfig.from_env(api_secret)
+    poller = BackgroundTrackPoller(
+        db=db,
+        config=PollerConfig.from_env(),
+        mirror_mode=mirror_cfg.is_mirror,
+    )
     ota_manager = OtaUpdateManager(
         current_version=TRACKER_SERVICE_VERSION,
         current_version_code=TRACKER_SERVICE_VERSION_CODE,
-        is_busy_fn=poller.is_busy_for_ota_restart,
+        is_busy_fn=(lambda: False) if mirror_cfg.is_mirror else poller.is_busy_for_ota_restart,
         on_diag_event=poller.record_system_diag_event,
     )
-    service = TrackerService(db=db, poller=poller, api_secret=api_secret, ota_manager=ota_manager)
+    service = TrackerService(
+        db=db,
+        poller=poller,
+        api_secret=api_secret,
+        ota_manager=ota_manager,
+        mirror_config=mirror_cfg,
+    )
 
     fastapi_app = build_fastapi_app(service)
     mounted_app = fastapi_app
@@ -729,8 +810,9 @@ def create_runtime() -> Tuple[FastAPI, BackgroundTrackPoller]:
             mounted_app = fastapi_app
 
     logger.info(
-        "LeapAuto ModelScope tracker v%s runtime ready (OTA source=%s, auto_ota=%s).",
+        "LeapAuto tracker v%s runtime ready (role=%s, OTA source=%s, auto_ota=%s).",
         TRACKER_SERVICE_VERSION,
+        mirror_cfg.role,
         ota_manager.active_source,
         ota_manager.status_snapshot().get("enabled"),
     )
@@ -743,6 +825,7 @@ def main() -> None:
     app, poller = create_runtime()
     service: TrackerService = app.state.tracker_service
     poller.start()
+    service.start_mirror_workers()
     if service.ota_manager is not None:
         service.ota_manager.start()
 
@@ -769,6 +852,7 @@ def main() -> None:
     finally:
         if service.ota_manager is not None:
             service.ota_manager.stop()
+        service.stop_mirror_workers()
         poller.stop()
         poller.db.close()
 

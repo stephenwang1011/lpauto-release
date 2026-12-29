@@ -44,6 +44,7 @@ OTA_MANAGED_RUNTIME_FILES: Tuple[str, ...] = (
     "db.py",
     "guide.html",
     "leap_client.py",
+    "mirror_sync.py",
     "ota_updater.py",
     "poller.py",
     "requirements.txt",

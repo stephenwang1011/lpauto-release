@@ -11,12 +11,19 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from db import TrackerDatabase
-from leap_client import LeapClient, LeapSession
+from leap_client import LeapApiError, LeapClient, LeapSession
+from mirror_sync import (
+    CollectorPushDispatcher,
+    MirrorLoopError,
+    MirrorRoleConfig,
+    MirrorSyncManager,
+    UpstreamProxyError,
+)
 from ota_updater import OtaUpdateManager
 from poller import BackgroundTrackPoller, PollerConfigValidationError
 
-TRACKER_SERVICE_VERSION = "6.4.17"
-TRACKER_SERVICE_VERSION_CODE = 6_004_017
+TRACKER_SERVICE_VERSION = "6.4.18"
+TRACKER_SERVICE_VERSION_CODE = 6_004_018
 WEB_AUTH_COOKIE_NAME = "lp_tracker_session"
 WEB_AUTH_COOKIE_MAX_AGE_SEC = 30 * 24 * 3600
 
@@ -233,6 +240,8 @@ class TrackerService:
         client_factory: Optional[Callable[[LeapSession], LeapClient]] = None,
         rate_limiter: Optional[AuthRateLimiter] = None,
         ota_manager: Optional[OtaUpdateManager] = None,
+        mirror_config: Optional[MirrorRoleConfig] = None,
+        mirror_http_session: Optional[Any] = None,
     ):
         self.db = db
         self.poller = poller
@@ -240,7 +249,56 @@ class TrackerService:
         self._client_factory = client_factory
         self.rate_limiter = rate_limiter or AuthRateLimiter()
         self.ota_manager = ota_manager
+        self.mirror_config = mirror_config or MirrorRoleConfig(role="standalone")
+        self.mirror_manager: Optional[MirrorSyncManager] = None
+        self.push_dispatcher: Optional[CollectorPushDispatcher] = None
         self._inherit_checked_keys: set[Tuple[int, str]] = set()
+
+        if self.mirror_config.is_mirror:
+            self.poller.mirror_mode = True
+            self.mirror_manager = MirrorSyncManager(
+                db=self.db,
+                config=self.mirror_config,
+                http_session=mirror_http_session,
+            )
+        elif self.mirror_config.has_push_targets:
+            self.push_dispatcher = CollectorPushDispatcher(
+                db=self.db,
+                config=self.mirror_config,
+                runtime_snapshot_fn=self._build_runtime_snapshot_for_mirror,
+                http_session=mirror_http_session,
+            )
+            self.db.set_on_data_mutated(self.push_dispatcher.notify_data_mutated)
+            self.poller.set_on_poll_completed(self.push_dispatcher.notify_poll_completed)
+
+    @property
+    def is_mirror_mode(self) -> bool:
+        return self.mirror_manager is not None
+
+    def start_mirror_workers(self) -> None:
+        if self.mirror_manager is not None:
+            self.mirror_manager.start()
+        if self.push_dispatcher is not None:
+            self.push_dispatcher.start()
+
+    def stop_mirror_workers(self) -> None:
+        if self.mirror_manager is not None:
+            self.mirror_manager.stop()
+        if self.push_dispatcher is not None:
+            self.push_dispatcher.stop()
+
+    def _guard_mirror_hop(self, is_mirror_hop: bool) -> None:
+        if is_mirror_hop and self.is_mirror_mode:
+            raise MirrorLoopError("检测到跨云镜像节点循环转发（请检查 UPSTREAM_URL 是否形成闭环）")
+
+    def _build_runtime_snapshot_for_mirror(self) -> Dict[str, Any]:
+        session = self.db.load_session()
+        vin = session.selected_vin if session else None
+        return {
+            "session": session.masked_summary() if session else LeapSession().masked_summary(),
+            "poller": self.poller.status_snapshot(),
+            "live_vehicle": self.poller.live_vehicle_snapshot(vin),
+        }
 
     def _build_client(self, session: LeapSession) -> LeapClient:
         if self._client_factory is not None:
@@ -297,20 +355,75 @@ class TrackerService:
             return {**self.get_ota_status(), "ok": False, "error": "当前实例未启用热更新器"}
         return {"ok": True, **self.ota_manager.set_auto_update_enabled(enabled)}
 
-    def get_poller_config(self) -> Dict[str, Any]:
+    def get_poller_config(self, is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_request("GET", "/api/poller/config", timeout=15.0)
         return {"ok": True, "config": self.poller.get_config_snapshot()}
 
-    def update_poller_config(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    def update_poller_config(self, payload: Dict[str, Any], is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            try:
+                return self.mirror_manager.forward_request("POST", "/api/poller/config", json_body=payload, timeout=15.0)
+            except UpstreamProxyError as exc:
+                if exc.status_code == 400:
+                    raise PollerConfigValidationError(str(exc)) from exc
+                raise
         if isinstance(payload, dict) and payload.get("reset_default") is True:
             cfg = self.poller.reset_dynamic_config()
             return {"ok": True, "reset": True, "config": cfg}
         cfg = self.poller.update_dynamic_config(payload)
         return {"ok": True, "reset": False, "config": cfg}
 
+    def poll_once(self, is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_poll_once()
+        return self.poller.poll_once(trigger="api_once")
+
+    def set_poller_paused(self, paused: bool, is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_poller_control(paused)
+        self.poller.set_paused(paused)
+        return {"ok": True, "paused": self.poller.is_paused()}
+
+    def activate_poller_boost(
+        self,
+        duration_sec: int = 300,
+        reason: str = "app_open",
+        is_mirror_hop: bool = False,
+    ) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_poller_boost(duration_sec=duration_sec, reason=reason)
+        return self.poller.activate_boost(duration_sec=duration_sec, reason=reason)
+
+    def probe_gateway_reachability(self, is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_request("POST", "/api/diag/gateway-probe", json_body={}, timeout=18.0)
+        return LeapClient.probe_gateway_reachability()
+
     def get_status(self) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            overlay = self.mirror_manager.status_overlay()
+            vin = self._resolve_vin(None) or None
+            return {
+                "server_version": TRACKER_SERVICE_VERSION,
+                "server_version_code": TRACKER_SERVICE_VERSION_CODE,
+                "session": overlay["session"],
+                "poller": overlay["poller"],
+                "live_vehicle": overlay["live_vehicle"],
+                "storage": self.db.get_stats(vin=vin),
+                "ota": self.get_ota_status(),
+                "mirror": overlay["mirror"],
+            }
+
         session = self.db.load_session()
         vin = session.selected_vin if session else None
-        return {
+        out: Dict[str, Any] = {
             "server_version": TRACKER_SERVICE_VERSION,
             "server_version_code": TRACKER_SERVICE_VERSION_CODE,
             "session": session.masked_summary() if session else LeapSession().masked_summary(),
@@ -319,8 +432,20 @@ class TrackerService:
             "storage": self.db.get_stats(vin=vin),
             "ota": self.get_ota_status(),
         }
+        if self.push_dispatcher is not None:
+            out["mirror"] = self.push_dispatcher.status_snapshot()
+        return out
 
-    def import_session(self, raw_auth: str, phone: str = "", vin: str = "") -> Dict[str, Any]:
+    def import_session(
+        self,
+        raw_auth: str,
+        phone: str = "",
+        vin: str = "",
+        is_mirror_hop: bool = False,
+    ) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_session_import(raw_auth=raw_auth, phone=phone, vin=vin)
         with self.poller.operation_lock:
             existing = self.db.load_session() or LeapSession()
             client = self._build_client(existing)
@@ -332,7 +457,11 @@ class TrackerService:
             self.poller.wake(reason="session_import")
             return {"ok": True, "session": updated.masked_summary()}
 
-    def clear_session(self) -> Dict[str, Any]:
+    def clear_session(self, is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            self._inherit_checked_keys.clear()
+            return self.mirror_manager.forward_session_clear()
         with self.poller.operation_lock:
             self.db.clear_session()
             self.poller.clear_live_cache()
@@ -345,10 +474,7 @@ class TrackerService:
         limit: int = 50,
         before_start_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        effective_vin = (vin or "").strip()
-        if not effective_vin:
-            session = self.db.load_session()
-            effective_vin = session.selected_vin if session else ""
+        effective_vin = self._resolve_vin(vin)
         trips = self.db.list_trips(vin=effective_vin or None, limit=limit, before_start_ms=before_start_ms)
         if before_start_ms is None and trips:
             needs_inherit = False
@@ -372,10 +498,15 @@ class TrackerService:
                         trips = self.db.list_trips(vin=effective_vin or None, limit=limit, before_start_ms=before_start_ms)
                 except Exception:
                     pass
+        live_snap = (
+            self.mirror_manager.live_vehicle_snapshot(effective_vin or None)
+            if self.mirror_manager is not None
+            else self.poller.live_vehicle_snapshot(effective_vin or None)
+        )
         return {
             "trips": trips,
             "count": len(trips),
-            "live_vehicle": self.poller.live_vehicle_snapshot(effective_vin or None),
+            "live_vehicle": live_snap,
         }
 
     def get_sync_bootstrap(
@@ -383,10 +514,7 @@ class TrackerService:
         vin: Optional[str] = None,
         limit: int = 100,
     ) -> Dict[str, Any]:
-        effective_vin = (vin or "").strip()
-        if not effective_vin:
-            session = self.db.load_session()
-            effective_vin = session.selected_vin if session else ""
+        effective_vin = self._resolve_vin(vin)
         bundle = self.db.fetch_sync_bootstrap(vin=effective_vin or None, limit=limit)
         trips = bundle["trips"]
         if trips:
@@ -411,6 +539,11 @@ class TrackerService:
                         trips = self.db.list_trips(vin=effective_vin or None, limit=limit)
                 except Exception:
                     pass
+        live_snap = (
+            self.mirror_manager.live_vehicle_snapshot(effective_vin or None)
+            if self.mirror_manager is not None
+            else self.poller.live_vehicle_snapshot(effective_vin or None)
+        )
         return {
             "ok": True,
             "vin": effective_vin,
@@ -418,7 +551,7 @@ class TrackerService:
             "count": len(trips),
             "parked_drains": bundle["parked_drains"],
             "vehicle_profile": bundle["vehicle_profile"],
-            "live_vehicle": self.poller.live_vehicle_snapshot(effective_vin or None),
+            "live_vehicle": live_snap,
         }
 
     def query_tracks_batch(
@@ -433,16 +566,24 @@ class TrackerService:
             "tracks": tracks_map,
         }
 
-    def delete_trip(self, trip_id: int) -> Dict[str, Any]:
+    def delete_trip(self, trip_id: int, is_mirror_hop: bool = False) -> Dict[str, Any]:
         deleted = self.db.delete_trip(trip_id)
+        if self.mirror_manager is not None and not is_mirror_hop:
+            self.mirror_manager.enqueue_upstream_mutation("delete_trip", {"trip_id": int(trip_id)})
         return {"ok": True, "deleted": deleted, "trip_id": trip_id}
 
     def import_trips_archive(
         self,
         trips: List[Dict[str, Any]],
         health_snapshots: Optional[List[Dict[str, Any]]] = None,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
         stats = self.db.import_trips_archive(trips, health_snapshots=health_snapshots)
+        if self.mirror_manager is not None and not is_mirror_hop and (trips or health_snapshots):
+            self.mirror_manager.enqueue_upstream_mutation(
+                "import_trips_archive",
+                {"trips": trips, "health_snapshots": health_snapshots},
+            )
         return {"ok": True, **stats}
 
     def query_tracks(
@@ -454,10 +595,7 @@ class TrackerService:
         pad_ms: int = 60_000,
         after_ts_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
-        effective_vin = (vin or "").strip()
-        if trip_id is None and not effective_vin:
-            session = self.db.load_session()
-            effective_vin = session.selected_vin if session else ""
+        effective_vin = self._resolve_vin(vin) if trip_id is None else (vin or "").strip()
         points = self.db.query_tracks(
             trip_id=trip_id,
             vin=effective_vin or None,
@@ -477,6 +615,10 @@ class TrackerService:
         if not effective_vin:
             session = self.db.load_session()
             effective_vin = session.selected_vin if session else ""
+        if not effective_vin and self.mirror_manager is not None:
+            recent = self.db.list_trips(limit=1)
+            if recent:
+                effective_vin = str(recent[0].get("vin") or "").strip()
         return effective_vin
 
     def get_charge_ledger(self, vin: Optional[str] = None, limit: int = 2000) -> Dict[str, Any]:
@@ -492,23 +634,47 @@ class TrackerService:
         cycles: Optional[List[Dict[str, Any]]] = None,
         pricing: Optional[Dict[str, Any]] = None,
         limit: int = 2000,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
         effective_vin = self._resolve_vin(vin)
         if not effective_vin:
             raise ValueError("缺少车辆 VIN，且服务端尚未绑定默认车辆")
-        return self.db.sync_charge_ledger(
+        merged = self.db.sync_charge_ledger(
             vin=effective_vin,
             anchor=anchor,
             cycles=cycles,
             pricing=pricing,
             max_cycles=limit,
         )
+        if self.mirror_manager is not None and not is_mirror_hop and (anchor or cycles or pricing):
+            self.mirror_manager.enqueue_upstream_mutation(
+                "sync_charge_ledger",
+                {
+                    "vin": effective_vin,
+                    "anchor": merged.get("anchor"),
+                    "cycles": cycles,
+                    "pricing": merged.get("pricing"),
+                    "limit": limit,
+                },
+            )
+        return merged
 
-    def update_trip_locations(self, vin: Optional[str] = None, items: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def update_trip_locations(
+        self,
+        vin: Optional[str] = None,
+        items: Optional[List[Dict[str, Any]]] = None,
+        is_mirror_hop: bool = False,
+    ) -> Dict[str, Any]:
         effective_vin = self._resolve_vin(vin)
-        updated = self.db.update_trip_locations(vin=effective_vin, items=items or [])
+        clean_items = items or []
+        updated = self.db.update_trip_locations(vin=effective_vin, items=clean_items)
         if updated > 0:
             self._inherit_checked_keys.clear()
+        if self.mirror_manager is not None and not is_mirror_hop and clean_items:
+            self.mirror_manager.enqueue_upstream_mutation(
+                "update_trip_locations",
+                {"vin": effective_vin, "items": clean_items},
+            )
         return {"ok": True, "updated": updated}
 
     def get_vehicle_profile(self, vin: Optional[str] = None) -> Dict[str, Any]:
@@ -521,11 +687,18 @@ class TrackerService:
         self,
         vin: Optional[str] = None,
         profile: Optional[Dict[str, Any]] = None,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
         effective_vin = self._resolve_vin(vin)
         if not effective_vin:
             raise ValueError("缺少车辆 VIN，且服务端尚未绑定默认车辆")
-        return self.db.sync_vehicle_profile(vin=effective_vin, profile=profile)
+        merged = self.db.sync_vehicle_profile(vin=effective_vin, profile=profile)
+        if self.mirror_manager is not None and not is_mirror_hop and isinstance(profile, dict):
+            self.mirror_manager.enqueue_upstream_mutation(
+                "sync_vehicle_profile",
+                {"vin": effective_vin, "profile": merged.get("profile") or profile},
+            )
+        return merged
 
     def list_parked_drains(self, vin: Optional[str] = None, limit: int = 100) -> Dict[str, Any]:
         effective_vin = self._resolve_vin(vin)
@@ -546,7 +719,19 @@ class TrackerService:
         begin_time: int,
         end_time: int,
         vin: Optional[str] = None,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            params: Dict[str, Any] = {"begin_time": int(begin_time), "end_time": int(end_time)}
+            if vin:
+                params["vin"] = vin.strip()
+            try:
+                return self.mirror_manager.forward_request("GET", "/api/energy-composition", params=params, timeout=20.0)
+            except UpstreamProxyError as exc:
+                if 400 <= exc.status_code < 500:
+                    raise LeapApiError(str(exc), http_status=exc.status_code) from exc
+                raise
         with self.poller.operation_lock:
             session = self.db.load_session()
             if not session or not session.old_auth:
@@ -558,7 +743,17 @@ class TrackerService:
         self,
         vin: Optional[str] = None,
         limit: int = 20,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_request(
+                "POST",
+                "/api/trips/backfill-ec",
+                json_body={"vin": vin or "", "limit": int(limit)},
+                timeout=25.0,
+                pull_after=True,
+            )
         from poller import backfill_pending_trip_energy
 
         with self.poller.operation_lock:
@@ -582,9 +777,16 @@ class TrackerService:
         self,
         vin: Optional[str] = None,
         items: Optional[List[Dict[str, Any]]] = None,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
         effective_vin = self._resolve_vin(vin)
-        updated = self.db.update_trip_energy_breakdowns(vin=effective_vin, items=items or [])
+        clean_items = items or []
+        updated = self.db.update_trip_energy_breakdowns(vin=effective_vin, items=clean_items)
+        if self.mirror_manager is not None and not is_mirror_hop and clean_items:
+            self.mirror_manager.enqueue_upstream_mutation(
+                "update_trip_ec",
+                {"vin": effective_vin, "items": clean_items},
+            )
         return {"ok": True, "updated": updated}
 
     @staticmethod
@@ -596,7 +798,15 @@ class TrackerService:
             return v[:2] + "***"
         return f"{v[:3]}***{v[-4:]}"
 
-    def clear_diag_logs(self, vin: Optional[str] = None) -> Dict[str, Any]:
+    def clear_diag_logs(self, vin: Optional[str] = None, is_mirror_hop: bool = False) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            return self.mirror_manager.forward_request(
+                "POST",
+                "/api/diag/clear",
+                json_body={"vin": vin or ""},
+                timeout=15.0,
+            )
         mem_cleared = self.poller.clear_diag_memory()
         db_cleared = self.db.clear_diag_logs(vin=vin)
         return {
@@ -615,7 +825,27 @@ class TrackerService:
         hours: float = 6.0,
         abnormal_only: bool = False,
         limit: int = 800,
+        is_mirror_hop: bool = False,
     ) -> Dict[str, Any]:
+        if self.mirror_manager is not None:
+            self._guard_mirror_hop(is_mirror_hop)
+            params: Dict[str, Any] = {
+                "hours": float(hours),
+                "abnormal_only": "true" if abnormal_only else "false",
+                "limit": int(limit),
+            }
+            if trip_id is not None:
+                params["trip_id"] = int(trip_id)
+            if vin:
+                params["vin"] = vin.strip()
+            if start_ms is not None:
+                params["start_ms"] = int(start_ms)
+            if end_ms is not None:
+                params["end_ms"] = int(end_ms)
+            try:
+                return self.mirror_manager.forward_request("GET", "/api/diag/logs", params=params, timeout=18.0)
+            except UpstreamProxyError:
+                pass
         from datetime import datetime, timedelta, timezone
         from leap_client import now_ms
 
@@ -833,3 +1063,65 @@ class TrackerService:
             "logs": enriched,
             "report_text": "\n".join(header_lines + row_lines),
         }
+
+    # ------------------------------------------------------------ 跨云镜像同步内部接口（受 X-Tracker-Secret 鉴权保护）
+
+    def handle_mirror_pull(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = payload if isinstance(payload, dict) else {}
+        cursors = body.get("cursors") if isinstance(body.get("cursors"), dict) else None
+        try:
+            known_rev = int(body.get("known_revision") or 0)
+        except (TypeError, ValueError):
+            known_rev = 0
+        try:
+            max_trips = int(body.get("max_trips") or 100)
+        except (TypeError, ValueError):
+            max_trips = 100
+        try:
+            max_points = int(body.get("max_points") or 2000)
+        except (TypeError, ValueError):
+            max_points = 2000
+
+        cur_rev = self.db.data_revision
+        runtime = self._build_runtime_snapshot_for_mirror()
+        sess_dict, sess_ms = self.db.get_session_with_meta()
+        sess_sync = {"session": sess_dict, "updated_at_ms": sess_ms} if (sess_dict and sess_ms > 0) else None
+
+        if known_rev > 0 and known_rev == cur_rev:
+            return {
+                "ok": True,
+                "up_to_date": True,
+                "data_revision": cur_rev,
+                "runtime": runtime,
+                "session_sync": sess_sync,
+            }
+
+        delta = self.db.export_mirror_delta(cursors=cursors, max_trips=max_trips, max_points=max_points)
+        return {
+            "ok": True,
+            "up_to_date": False,
+            "data_revision": int(delta["data_revision"]),
+            "delta": delta,
+            "runtime": runtime,
+            "session_sync": sess_sync,
+        }
+
+    def handle_mirror_push(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.mirror_manager is None:
+            raise ValueError("当前节点未启用镜像接收模式（未配置 UPSTREAM_URL）")
+        return self.mirror_manager.receive_upstream_push(payload)
+
+    def handle_mirror_sync_session(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if not isinstance(payload, dict) or not isinstance(payload.get("session"), dict):
+            raise ValueError("缺少有效 session 数据")
+        try:
+            upd_ms = int(payload.get("updated_at_ms") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("updated_at_ms 无效") from exc
+        changed = self.db.sync_session_if_newer(payload["session"], upd_ms)
+        if changed and not self.is_mirror_mode:
+            self.poller.consecutive_errors = 0
+            self.poller.consecutive_waf_blocks = 0
+            self.poller.last_error = ""
+            self.poller.wake(reason="mirror_session_sync")
+        return {"ok": True, "updated": changed}

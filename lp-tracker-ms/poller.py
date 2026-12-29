@@ -2110,8 +2110,12 @@ class BackgroundTrackPoller:
         config: Optional[PollerConfig] = None,
         client_factory: Optional[Callable[[LeapSession], LeapClient]] = None,
         rand_fn: Optional[Callable[[], float]] = None,
+        mirror_mode: bool = False,
+        on_poll_completed: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.db = db
+        self.mirror_mode = bool(mirror_mode)
+        self._on_poll_completed = on_poll_completed
         self._config_source: str = "default"
         if config is not None:
             self.config = config
@@ -2417,7 +2421,17 @@ class BackgroundTrackPoller:
             parts.append(f"http={http_ms}ms")
         return ",".join(parts)[:180]
 
+    def set_on_poll_completed(self, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
+        self._on_poll_completed = callback
+
     def poll_once(self, trigger: str = "timer") -> Dict[str, Any]:
+        if self.mirror_mode:
+            return {
+                "ok": False,
+                "error": "当前实例为国内只读镜像网关，本地零跑轮询已永久关闭",
+                "next_interval_sec": self.config.parked_interval_sec,
+            }
+        poll_out: Optional[Dict[str, Any]] = None
         with self._op_lock:
             session = self.db.load_session()
             if session is None or not session.selected_vin or not session.new_auth:
@@ -2486,7 +2500,7 @@ class BackgroundTrackPoller:
                     },
                     persist_to_db=(action_name != "parked_idle"),
                 )
-                return {"ok": True, **result}
+                poll_out = {"ok": True, **result}
             except LeapApiError as exc:
                 http_elapsed_ms = max(0, int(round((time.monotonic() - t_req_start) * 1000)))
                 err_ts = now_ms()
@@ -2558,6 +2572,15 @@ class BackgroundTrackPoller:
                     persist_to_db=True,
                 )
                 return {"ok": False, "error": self.last_error, "next_interval_sec": backoff}
+        if poll_out is not None:
+            cb = self._on_poll_completed
+            if cb is not None:
+                try:
+                    cb(poll_out)
+                except Exception:
+                    pass
+            return poll_out
+        return {"ok": False, "error": "poll_aborted", "next_interval_sec": self.config.parked_interval_sec}
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
@@ -2586,6 +2609,8 @@ class BackgroundTrackPoller:
             self.db.close_idle_connections()
 
     def start(self) -> None:
+        if self.mirror_mode:
+            return
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()

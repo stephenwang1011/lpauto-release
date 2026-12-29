@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from cryptography.fernet import Fernet, InvalidToken
 
@@ -553,7 +553,10 @@ class TrackerDatabase:
         # 热路径写穿透缓存：停车休眠期间（>90% 时间）实现 0 数据库连接，确保 Neon 5 分钟无访问自动休眠省额度
         self._session_cache_loaded: bool = False
         self._session_cache_dict: Optional[Dict[str, Any]] = None
+        self._session_cache_updated_ms: int = 0
         self._session_cache_gen: int = 0
+        self._data_revision: int = now_ms()
+        self._on_data_mutated: Optional[Callable[[str, int], None]] = None
         self._meta_cache: Dict[str, str] = {}
         self._meta_cache_gen: Dict[str, int] = {}
         self._active_trip_by_vin: Dict[str, Optional[Dict[str, Any]]] = {}
@@ -589,6 +592,28 @@ class TrackerDatabase:
     def _invalidate_stats_cache(self) -> None:
         with self._lock:
             self._stats_cache.clear()
+
+    @property
+    def data_revision(self) -> int:
+        with self._lock:
+            return self._data_revision
+
+    def set_on_data_mutated(self, callback: Optional[Callable[[str, int], None]]) -> None:
+        with self._lock:
+            self._on_data_mutated = callback
+
+    def _bump_revision(self, domain: str = "data") -> int:
+        cb: Optional[Callable[[str, int], None]] = None
+        with self._lock:
+            self._data_revision = max(self._data_revision + 1, now_ms())
+            rev = self._data_revision
+            cb = self._on_data_mutated
+        if cb is not None:
+            try:
+                cb(domain, rev)
+            except Exception:
+                pass
+        return rev
 
     @staticmethod
     def _safe_close_pg(conn: Any) -> None:
@@ -977,7 +1002,9 @@ class TrackerDatabase:
         with self._lock:
             self._session_cache_gen += 1
             self._session_cache_dict = dict(session_dict)
+            self._session_cache_updated_ms = ts
             self._session_cache_loaded = True
+        self._bump_revision("session")
 
     def load_session(self) -> Optional[LeapSession]:
         with self._lock:
@@ -985,14 +1012,18 @@ class TrackerDatabase:
                 return LeapSession.from_dict(dict(self._session_cache_dict)) if self._session_cache_dict else None
             gen_before = self._session_cache_gen
 
-        def _exec(conn: Any) -> Optional[str]:
+        def _exec(conn: Any) -> Optional[Tuple[str, int]]:
             cur = conn.cursor()
-            cur.execute("SELECT session_cipher FROM leap_session WHERE id = 1")
+            cur.execute("SELECT session_cipher, updated_at_ms FROM leap_session WHERE id = 1")
             row = cur.fetchone()
             cur.close()
-            return str(row["session_cipher"]) if row else None
+            if not row:
+                return None
+            return str(row["session_cipher"]), int(row["updated_at_ms"] or 0)
 
-        cipher_text = self._run_with_retry(_exec)
+        loaded_row = self._run_with_retry(_exec)
+        cipher_text = loaded_row[0] if loaded_row else None
+        loaded_ts = loaded_row[1] if loaded_row else 0
         decoded: Optional[Dict[str, Any]] = None
         if cipher_text:
             try:
@@ -1002,9 +1033,11 @@ class TrackerDatabase:
             except ValueError:
                 # 更换 API_SECRET 后旧密文无法用新密钥解密：平滑降级为待重新同步凭据状态，避免全站接口报 500 死锁
                 decoded = None
+                loaded_ts = 0
         with self._lock:
             if self._session_cache_gen == gen_before and not self._session_cache_loaded:
                 self._session_cache_dict = dict(decoded) if decoded else None
+                self._session_cache_updated_ms = loaded_ts if decoded else 0
                 self._session_cache_loaded = True
             return LeapSession.from_dict(dict(self._session_cache_dict)) if self._session_cache_dict else None
 
@@ -1018,28 +1051,24 @@ class TrackerDatabase:
         with self._lock:
             self._session_cache_gen += 1
             self._session_cache_dict = None
+            self._session_cache_updated_ms = 0
             self._session_cache_loaded = True
+        self._bump_revision("session")
 
     def get_session_with_meta(self) -> Tuple[Optional[Dict[str, Any]], int]:
-        """读取解密后的零跑会话字典及其落盘更新时间戳（供双服务热备 LWW 同步防切换 401）。"""
-        def _exec(conn: Any) -> Optional[Tuple[str, int]]:
-            cur = conn.cursor()
-            cur.execute("SELECT session_cipher, updated_at_ms FROM leap_session WHERE id = 1")
-            row = cur.fetchone()
-            cur.close()
-            if not row:
-                return None
-            return str(row["session_cipher"]), int(row["updated_at_ms"] or 0)
-
-        res = self._run_with_retry(_exec)
-        if not res:
-            return None, 0
-        cipher_text, updated_ms = res
-        try:
-            decoded = self.cipher.decrypt_json(cipher_text)
-            return (dict(decoded) if isinstance(decoded, dict) else None), updated_ms
-        except Exception:
-            return None, 0
+        """读取解密后的零跑会话字典及其落盘更新时间戳（优先命中内存写穿透缓存，确保停车休眠期 0 Neon 查询）。"""
+        with self._lock:
+            if self._session_cache_loaded:
+                return (
+                    (dict(self._session_cache_dict) if self._session_cache_dict else None),
+                    int(self._session_cache_updated_ms or 0),
+                )
+        self.load_session()
+        with self._lock:
+            return (
+                (dict(self._session_cache_dict) if self._session_cache_dict else None),
+                int(self._session_cache_updated_ms or 0),
+            )
 
     def sync_session_if_newer(self, incoming_dict: Dict[str, Any], incoming_updated_ms: int) -> bool:
         """当对端主服务的零跑会话更新时，用本库密钥重新 Fernet 加密落盘（保障未来切主备 0 掉线接管）。"""
@@ -1076,7 +1105,9 @@ class TrackerDatabase:
         with self._lock:
             self._session_cache_gen += 1
             self._session_cache_dict = dict(clean_dict)
+            self._session_cache_updated_ms = int(incoming_updated_ms)
             self._session_cache_loaded = True
+        self._bump_revision("session")
         return True
 
     # ------------------------------------------------------------ 元数据开关（含写穿透缓存）
@@ -1364,6 +1395,7 @@ class TrackerDatabase:
             else:
                 self._last_point_by_trip_id[created_id] = None
             self._stats_cache.clear()
+        self._bump_revision("trips")
         return created_id
 
     def append_point(
@@ -1538,6 +1570,7 @@ class TrackerDatabase:
                 updated["updated_at_ms"] = ts_now
                 self._active_trip_by_vin[sample.vin] = updated
             self._stats_cache.clear()
+        self._bump_revision("points")
 
     def update_active_trip_telemetry(
         self,
@@ -1628,6 +1661,7 @@ class TrackerDatabase:
                         updated["refueled_gain_pct"] = stationary_ledger[1]
                 updated["updated_at_ms"] = ts_now
                 self._active_trip_by_vin[vin] = updated
+        self._bump_revision("trips")
         return True
 
     def _recompute_trip_fuel_ledger_in_tx(
@@ -1715,6 +1749,7 @@ class TrackerDatabase:
                 if v is not None and int(v.get("id") or 0) == tid:
                     self._active_trip_by_vin.pop(k, None)
             self._stats_cache.clear()
+        self._bump_revision("trips")
 
     def delete_trip(self, trip_id: int) -> bool:
         tid = int(trip_id)
@@ -1767,6 +1802,8 @@ class TrackerDatabase:
                 if v is not None and int(v.get("id") or 0) == tid:
                     self._active_trip_by_vin.pop(k, None)
             self._stats_cache.clear()
+        if deleted:
+            self._bump_revision("trips")
         return deleted
 
     def list_trips(
@@ -2001,6 +2038,8 @@ class TrackerDatabase:
 
         with self._write_lock:
             self._run_with_retry(_exec)
+        if settled:
+            self._bump_revision("trips")
 
     def update_trip_energy_breakdowns(self, vin: str, items: List[Dict[str, Any]]) -> int:
         """接收客户端兜底查获的原厂三项分路能耗回写（仅当云端对应已完结行程尚未写入分项能耗时落盘）。"""
@@ -2076,7 +2115,10 @@ class TrackerDatabase:
             return updated_count
 
         with self._write_lock:
-            return self._run_with_retry(_exec)
+            updated_cnt = self._run_with_retry(_exec)
+        if updated_cnt > 0:
+            self._bump_revision("trips")
+        return updated_cnt
 
     def query_tracks(
         self,
@@ -3122,7 +3164,9 @@ class TrackerDatabase:
             }
 
         with self._write_lock:
-            return self._run_with_retry(_exec)
+            res = self._run_with_retry(_exec)
+        self._bump_revision("charge")
+        return res
 
     # ------------------------------------------------------------ 行程地名共享、爱车档案、驻车掉电与每日胎压/温控快照
 
@@ -3218,6 +3262,8 @@ class TrackerDatabase:
                             if e_loc and (overwrite or not patched.get("end_location")):
                                 patched["end_location"] = e_loc
                             self._active_trip_by_vin[clean_vin] = patched
+        if updated > 0:
+            self._bump_revision("trips")
         return updated
 
     def auto_inherit_known_trip_locations(
@@ -3539,6 +3585,8 @@ class TrackerDatabase:
                     if prof_res.get("battery_capacity_kwh") is not None
                     else None
                 )
+        if clean_inc is not None:
+            self._bump_revision("profile")
         return result
 
     def record_parked_drain(
@@ -3594,7 +3642,8 @@ class TrackerDatabase:
                             energy_kwh = %s,
                             sentry_active_ratio = %s,
                             min_battery_temp_c = COALESCE(%s, min_battery_temp_c),
-                            odometer_km = COALESCE(%s, odometer_km)
+                            odometer_km = COALESCE(%s, odometer_km),
+                            created_at_ms = %s
                         WHERE id = %s
                         """
                     ),
@@ -3608,6 +3657,7 @@ class TrackerDatabase:
                         ratio,
                         min_battery_temp_c,
                         odometer_km,
+                        ts_now,
                         row_id,
                     ),
                 )
@@ -3683,7 +3733,10 @@ class TrackerDatabase:
             return row_id
 
         with self._write_lock:
-            return self._run_with_retry(_exec)
+            drain_row_id = self._run_with_retry(_exec)
+        if drain_row_id is not None:
+            self._bump_revision("drain")
+        return drain_row_id
 
     def list_parked_drains(self, vin: str, limit: int = 100) -> List[Dict[str, Any]]:
         clean_vin = (vin or "").strip()
@@ -4055,6 +4108,7 @@ class TrackerDatabase:
 
         with self._write_lock:
             self._run_with_retry(_exec)
+        self._bump_revision("health")
 
     def list_health_snapshots(self, vin: str, limit: int = 90) -> List[Dict[str, Any]]:
         clean_vin = (vin or "").strip()
@@ -4546,6 +4600,7 @@ class TrackerDatabase:
             ins_t, upd_t, ins_p = self._run_with_retry(_exec)
         if ins_t > 0 or upd_t > 0 or ins_p > 0:
             self._invalidate_stats_cache()
+            self._bump_revision("archive")
 
         health_cnt = 0
         if isinstance(health_snapshots, list):
@@ -4716,3 +4771,844 @@ class TrackerDatabase:
             }
 
         return self._run_with_retry(_exec)
+
+    # ------------------------------------------------------------ 跨云主从镜像增量复制（保留权威主键 ID + 零重复幂等对齐）
+
+    def export_mirror_delta(
+        self,
+        cursors: Optional[Dict[str, Any]] = None,
+        max_trips: int = 100,
+        max_points: int = 2000,
+    ) -> Dict[str, Any]:
+        """按单调复合水位游标增量导出主采集库变更集（供海外主采集节点 -> 国内只读镜像节点同步）。"""
+        c = cursors if isinstance(cursors, dict) else {}
+        trips_updated_ms = max(0, int(c.get("trips_updated_ms") or 0))
+        trips_tie_id = max(0, int(c.get("trips_tie_id") or 0))
+        last_point_id = max(0, int(c.get("last_point_id") or 0))
+        deleted_since_ms = max(0, int(c.get("deleted_since_ms") or 0))
+        deleted_tie_start_ms = max(0, int(c.get("deleted_tie_start_ms") or 0))
+        drains_since_ms = max(0, int(c.get("drains_since_ms") or 0))
+        drains_tie_id = max(0, int(c.get("drains_tie_id") or 0))
+        health_since_ms = max(0, int(c.get("health_since_ms") or 0))
+        health_tie_id = max(0, int(c.get("health_tie_id") or 0))
+        aux_since_ms = max(0, int(c.get("aux_since_ms") or 0))
+
+        safe_max_trips = max(1, min(int(max_trips), 300))
+        safe_max_points = max(1, min(int(max_points), 5000))
+        rev_before = self.data_revision
+
+        def _exec(conn: Any) -> Dict[str, Any]:
+            cur = conn.cursor()
+
+            # 1. 已删除行程墓碑
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT vin, start_time_ms, deleted_at_ms
+                    FROM deleted_trips
+                    WHERE deleted_at_ms > %s
+                       OR (deleted_at_ms = %s AND start_time_ms > %s)
+                    ORDER BY deleted_at_ms ASC, start_time_ms ASC
+                    LIMIT 500
+                    """
+                ),
+                (deleted_since_ms, deleted_since_ms, deleted_tie_start_ms),
+            )
+            deleted_rows = [dict(r) for r in cur.fetchall()]
+            next_del_ms = deleted_since_ms
+            next_del_tie = deleted_tie_start_ms
+            if deleted_rows:
+                next_del_ms = int(deleted_rows[-1]["deleted_at_ms"])
+                next_del_tie = int(deleted_rows[-1]["start_time_ms"])
+
+            # 2. 行程主表（含正在行驶中 active 与已完结 completed）
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT * FROM trips
+                    WHERE updated_at_ms > %s
+                       OR (updated_at_ms = %s AND id > %s)
+                    ORDER BY updated_at_ms ASC, id ASC
+                    LIMIT %s
+                    """
+                ),
+                (trips_updated_ms, trips_updated_ms, trips_tie_id, safe_max_trips + 1),
+            )
+            raw_trip_rows = [dict(r) for r in cur.fetchall()]
+            more_trips = len(raw_trip_rows) > safe_max_trips
+            trip_rows = raw_trip_rows[:safe_max_trips]
+            next_trips_ms = trips_updated_ms
+            next_trips_tie = trips_tie_id
+            if trip_rows:
+                next_trips_ms = int(trip_rows[-1]["updated_at_ms"])
+                next_trips_tie = int(trip_rows[-1]["id"])
+
+            # 3. 轨迹点表（严格按自增主键 id 单调增量导出，绝不漏掉延迟唤醒的驻车种子点）
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT * FROM track_points
+                    WHERE id > %s
+                    ORDER BY id ASC
+                    LIMIT %s
+                    """
+                ),
+                (last_point_id, safe_max_points + 1),
+            )
+            raw_pt_rows = [dict(r) for r in cur.fetchall()]
+            more_points = len(raw_pt_rows) > safe_max_points
+            pt_rows = raw_pt_rows[:safe_max_points]
+            next_pt_id = int(pt_rows[-1]["id"]) if pt_rows else last_point_id
+
+            # 若本批轨迹点引用了尚未在本批 trip_rows 中出现的父行程，一并附带父行程确保外键 100% 完整
+            included_trip_ids = {int(t["id"]) for t in trip_rows}
+            missing_parent_ids = sorted({int(p["trip_id"]) for p in pt_rows if int(p["trip_id"]) not in included_trip_ids})
+            parent_trips: List[Dict[str, Any]] = []
+            if missing_parent_ids:
+                ph = ", ".join(["%s"] * len(missing_parent_ids))
+                cur.execute(
+                    self._sql(f"SELECT * FROM trips WHERE id IN ({ph}) ORDER BY id ASC"),
+                    tuple(missing_parent_ids),
+                )
+                parent_trips = [dict(r) for r in cur.fetchall()]
+
+            # 4. 驻车掉电记录
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT * FROM parked_drain_logs
+                    WHERE created_at_ms > %s
+                       OR (created_at_ms = %s AND id > %s)
+                    ORDER BY created_at_ms ASC, id ASC
+                    LIMIT 200
+                    """
+                ),
+                (drains_since_ms, drains_since_ms, drains_tie_id),
+            )
+            drain_rows = [dict(r) for r in cur.fetchall()]
+            next_drains_ms = drains_since_ms
+            next_drains_tie = drains_tie_id
+            if drain_rows:
+                next_drains_ms = int(drain_rows[-1]["created_at_ms"])
+                next_drains_tie = int(drain_rows[-1]["id"])
+
+            # 5. 每日车况健康快照
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT * FROM vehicle_health_snapshots
+                    WHERE ts_ms > %s
+                       OR (ts_ms = %s AND id > %s)
+                    ORDER BY ts_ms ASC, id ASC
+                    LIMIT 200
+                    """
+                ),
+                (health_since_ms, health_since_ms, health_tie_id),
+            )
+            health_rows = [dict(r) for r in cur.fetchall()]
+            next_health_ms = health_since_ms
+            next_health_tie = health_tie_id
+            if health_rows:
+                next_health_ms = int(health_rows[-1]["ts_ms"])
+                next_health_tie = int(health_rows[-1]["id"])
+
+            # 6. 爱车配置档案与充电账本（解密导出，兼容不同端独立重加密）
+            next_aux_ms = aux_since_ms
+            profiles_out: List[Dict[str, Any]] = []
+            cur.execute(
+                self._sql(
+                    """
+                    SELECT vin, profile_cipher, updated_at_ms
+                    FROM vehicle_profiles
+                    WHERE updated_at_ms > %s
+                    ORDER BY updated_at_ms ASC
+                    """
+                ),
+                (aux_since_ms,),
+            )
+            for prow in cur.fetchall():
+                p_ts = int(prow["updated_at_ms"] or 0)
+                try:
+                    dec_prof = self.cipher.decrypt_json(str(prow["profile_cipher"]))
+                except Exception:
+                    dec_prof = None
+                if isinstance(dec_prof, dict):
+                    profiles_out.append({"vin": str(prow["vin"]), "profile": dec_prof, "updated_at_ms": p_ts})
+                if p_ts > next_aux_ms:
+                    next_aux_ms = p_ts
+
+            changed_charge_vins: Dict[str, int] = {}
+            for tbl in ("charge_cycles", "charge_anchors", "charge_price_configs"):
+                cur.execute(
+                    self._sql(
+                        f"SELECT vin, MAX(updated_at_ms) AS max_ts FROM {tbl} WHERE updated_at_ms > %s GROUP BY vin"
+                    ),
+                    (aux_since_ms,),
+                )
+                for crow in cur.fetchall():
+                    c_vin = str(crow["vin"] or "").strip()
+                    c_ts = int(crow["max_ts"] or 0)
+                    if c_vin and c_ts > changed_charge_vins.get(c_vin, 0):
+                        changed_charge_vins[c_vin] = c_ts
+                    if c_ts > next_aux_ms:
+                        next_aux_ms = c_ts
+
+            cur.close()
+            return {
+                "more_trips": more_trips,
+                "more_points": more_points,
+                "deleted_trips": deleted_rows,
+                "trips": parent_trips + trip_rows,
+                "points": pt_rows,
+                "parked_drains": drain_rows,
+                "health_snapshots": health_rows,
+                "vehicle_profiles": profiles_out,
+                "changed_charge_vins": changed_charge_vins,
+                "next_cursors": {
+                    "trips_updated_ms": next_trips_ms,
+                    "trips_tie_id": next_trips_tie,
+                    "last_point_id": next_pt_id,
+                    "deleted_since_ms": next_del_ms,
+                    "deleted_tie_start_ms": next_del_tie,
+                    "drains_since_ms": next_drains_ms,
+                    "drains_tie_id": next_drains_tie,
+                    "health_since_ms": next_health_ms,
+                    "health_tie_id": next_health_tie,
+                    "aux_since_ms": next_aux_ms,
+                },
+            }
+
+        core = self._run_with_retry(_exec)
+        charge_ledgers: List[Dict[str, Any]] = []
+        for c_vin in sorted(core["changed_charge_vins"].keys()):
+            ledger = self.get_charge_ledger(vin=c_vin, max_cycles=self.MAX_STORED_CHARGE_CYCLES)
+            charge_ledgers.append(ledger)
+
+        has_more = bool(core["more_trips"] or core["more_points"])
+        return {
+            "data_revision": rev_before,
+            "has_more": has_more,
+            "next_cursors": core["next_cursors"],
+            "deleted_trips": core["deleted_trips"],
+            "trips": core["trips"],
+            "points": core["points"],
+            "parked_drains": core["parked_drains"],
+            "health_snapshots": core["health_snapshots"],
+            "vehicle_profiles": core["vehicle_profiles"],
+            "charge_ledgers": charge_ledgers,
+        }
+
+    def apply_mirror_delta(self, delta: Dict[str, Any]) -> Dict[str, int]:
+        """在镜像库幂等应用上游主库增量变更集（严格对齐上游权威 trip_id，自动消解历史本地 ID 冲突与重复行程）。"""
+        if not isinstance(delta, dict):
+            raise ValueError("delta 必须为字典")
+
+        deleted_items = delta.get("deleted_trips") if isinstance(delta.get("deleted_trips"), list) else []
+        trip_items = delta.get("trips") if isinstance(delta.get("trips"), list) else []
+        point_items = delta.get("points") if isinstance(delta.get("points"), list) else []
+        drain_items = delta.get("parked_drains") if isinstance(delta.get("parked_drains"), list) else []
+        health_items = delta.get("health_snapshots") if isinstance(delta.get("health_snapshots"), list) else []
+        profile_items = delta.get("vehicle_profiles") if isinstance(delta.get("vehicle_profiles"), list) else []
+        ledger_items = delta.get("charge_ledgers") if isinstance(delta.get("charge_ledgers"), list) else []
+
+        trip_cols = (
+            "id", "vin", "status", "start_time_ms", "end_time_ms",
+            "start_lat", "start_lon", "end_lat", "end_lon",
+            "start_mileage", "end_mileage", "distance_km",
+            "start_soc", "end_soc", "start_fuel_soc", "end_fuel_soc",
+            "net_fuel_drop_pct", "refueled_gain_pct",
+            "start_location", "end_location",
+            "driver_ec_kwh", "ac_ec_kwh", "other_ec_kwh",
+            "ec_checked_count", "ec_checked_at_ms",
+            "max_speed_kmh", "point_count", "created_at_ms", "updated_at_ms",
+        )
+        insert_trip_sql = self._sql(
+            f"INSERT INTO trips ({', '.join(trip_cols)}) VALUES ({', '.join(['%s'] * len(trip_cols))})"
+        )
+        insert_pt_sql = self._sql(
+            """
+            INSERT INTO track_points (
+                trip_id, vin, ts_ms, lat, lon, speed_kmh, soc, mileage_km,
+                gear, coord_system, voltage_v, current_a, battery_temp_c,
+                interior_temp_c, thermal_active, fuel_soc
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, %s,
+                %s, %s, %s
+            )
+            """
+        )
+
+        max_batch_tid = 0
+        for raw_t in trip_items:
+            if isinstance(raw_t, dict):
+                try:
+                    max_batch_tid = max(max_batch_tid, int(raw_t.get("id") or 0))
+                except (TypeError, ValueError):
+                    pass
+
+        def _exec_core(conn: Any) -> Dict[str, int]:
+            cur = conn.cursor()
+            deleted_applied = 0
+            trips_upserted = 0
+            points_inserted = 0
+            drains_upserted = 0
+            explicit_trip_inserted = False
+
+            # 1. 应用墓碑删除
+            for d_item in deleted_items:
+                if not isinstance(d_item, dict):
+                    continue
+                d_vin = str(d_item.get("vin") or "").strip()
+                try:
+                    d_start = int(d_item.get("start_time_ms") or 0)
+                    d_at = int(d_item.get("deleted_at_ms") or now_ms())
+                except (TypeError, ValueError):
+                    continue
+                if not d_vin or d_start <= 0:
+                    continue
+                cur.execute(
+                    self._sql("DELETE FROM trips WHERE vin = %s AND ABS(start_time_ms - %s) <= 1000"),
+                    (d_vin, d_start),
+                )
+                if cur.rowcount > 0:
+                    deleted_applied += cur.rowcount
+                cur.execute(
+                    self._sql(
+                        """
+                        INSERT INTO deleted_trips (vin, start_time_ms, deleted_at_ms)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (vin, start_time_ms) DO UPDATE SET
+                            deleted_at_ms = CASE
+                                WHEN EXCLUDED.deleted_at_ms > deleted_trips.deleted_at_ms
+                                THEN EXCLUDED.deleted_at_ms
+                                ELSE deleted_trips.deleted_at_ms
+                            END
+                        """
+                    ),
+                    (d_vin, d_start, d_at),
+                )
+
+            cur.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM trips")
+            max_id_row = cur.fetchone()
+            alloc_free_id = max(int(max_id_row["max_id"] or 0) if max_id_row else 0, max_batch_tid) + 100_000
+
+            # 2. 按上游权威 ID 对齐并幂等写入行程
+            dedup_trips_by_id: Dict[int, Dict[str, Any]] = {}
+            for raw_t in trip_items:
+                if not isinstance(raw_t, dict):
+                    continue
+                try:
+                    tid = int(raw_t.get("id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if tid > 0:
+                    prev_t = dedup_trips_by_id.get(tid)
+                    if prev_t is None or int(raw_t.get("updated_at_ms") or 0) >= int(prev_t.get("updated_at_ms") or 0):
+                        dedup_trips_by_id[tid] = raw_t
+
+            for tid, raw_t in sorted(dedup_trips_by_id.items(), key=lambda kv: kv[0]):
+                t_vin = str(raw_t.get("vin") or "").strip()[:32]
+                status = str(raw_t.get("status") or "completed").strip().lower()
+                if status not in ("active", "completed"):
+                    status = "completed"
+                try:
+                    s_ms = int(raw_t.get("start_time_ms") or 0)
+                    e_ms = int(raw_t.get("end_time_ms") or s_ms)
+                    inc_upd_ms = int(raw_t.get("updated_at_ms") or now_ms())
+                    inc_cre_ms = int(raw_t.get("created_at_ms") or s_ms)
+                except (TypeError, ValueError):
+                    continue
+                if not t_vin or s_ms <= 0:
+                    continue
+                if e_ms < s_ms:
+                    e_ms = s_ms
+
+                # 检查本地墓碑（防用户刚在镜像侧删除、异步队列尚未刷到上游前被旧推送复活）
+                cur.execute(
+                    self._sql(
+                        "SELECT deleted_at_ms FROM deleted_trips WHERE vin = %s AND ABS(start_time_ms - %s) <= 1000 LIMIT 1"
+                    ),
+                    (t_vin, s_ms),
+                )
+                tomb = cur.fetchone()
+                if tomb is not None:
+                    continue
+
+                cur.execute(self._sql("SELECT * FROM trips WHERE id = %s"), (tid,))
+                row_at_id_raw = cur.fetchone()
+                row_at_id = dict(row_at_id_raw) if row_at_id_raw is not None else None
+
+                # 若 tid 被历史上镜像独立采集的另一趟完全无关行程占用，先无损迁移该历史行程至空闲高位 ID
+                if row_at_id is not None:
+                    same_vin = str(row_at_id.get("vin") or "") == t_vin
+                    time_diff = abs(int(row_at_id.get("start_time_ms") or 0) - s_ms)
+                    if (not same_vin) or time_diff > 90_000:
+                        alloc_free_id += 1
+                        reloc_id = alloc_free_id
+                        reloc_vals = tuple(
+                            (reloc_id if col == "id" else row_at_id.get(col)) for col in trip_cols
+                        )
+                        cur.execute(insert_trip_sql, reloc_vals)
+                        explicit_trip_inserted = True
+                        cur.execute(
+                            self._sql("UPDATE track_points SET trip_id = %s WHERE trip_id = %s"),
+                            (reloc_id, tid),
+                        )
+                        cur.execute(self._sql("DELETE FROM trips WHERE id = %s"), (tid,))
+                        row_at_id = None
+
+                # 检查是否存在同一趟自然行程的历史不同本地 ID 副本，若有则合并地名/能耗与轨迹点并收拢至权威 tid
+                legacy_dup: Optional[Dict[str, Any]] = None
+                if row_at_id is None:
+                    cur.execute(
+                        self._sql(
+                            """
+                            SELECT * FROM trips
+                            WHERE vin = %s AND id != %s AND ABS(start_time_ms - %s) <= 60000
+                            ORDER BY ABS(start_time_ms - %s) ASC, id ASC
+                            LIMIT 1
+                            """
+                        ),
+                        (t_vin, tid, s_ms, s_ms),
+                    )
+                    cand_raw = cur.fetchone()
+                    if cand_raw is not None:
+                        cand = dict(cand_raw)
+                        c_s = int(cand.get("start_time_ms") or 0)
+                        c_e = max(c_s, int(cand.get("end_time_ms") or c_s))
+                        overlaps = not (c_e < s_ms or e_ms < c_s)
+                        if c_s == s_ms or overlaps:
+                            legacy_dup = cand
+
+                base_existing = row_at_id if row_at_id is not None else legacy_dup
+                inc_s_loc = str(raw_t.get("start_location") or "").strip() or None
+                inc_e_loc = str(raw_t.get("end_location") or "").strip() or None
+                ex_s_loc = str(base_existing.get("start_location") or "").strip() or None if base_existing else None
+                ex_e_loc = str(base_existing.get("end_location") or "").strip() or None if base_existing else None
+                ex_upd_ms = int(base_existing.get("updated_at_ms") or 0) if base_existing else 0
+
+                if ex_upd_ms > inc_upd_ms:
+                    final_s_loc = ex_s_loc or inc_s_loc
+                    final_e_loc = ex_e_loc or inc_e_loc
+                else:
+                    final_s_loc = inc_s_loc or ex_s_loc
+                    final_e_loc = inc_e_loc or ex_e_loc
+
+                final_drv_ec = (
+                    raw_t.get("driver_ec_kwh")
+                    if raw_t.get("driver_ec_kwh") is not None
+                    else (base_existing.get("driver_ec_kwh") if base_existing else None)
+                )
+                final_ac_ec = (
+                    raw_t.get("ac_ec_kwh")
+                    if raw_t.get("ac_ec_kwh") is not None
+                    else (base_existing.get("ac_ec_kwh") if base_existing else None)
+                )
+                final_oth_ec = (
+                    raw_t.get("other_ec_kwh")
+                    if raw_t.get("other_ec_kwh") is not None
+                    else (base_existing.get("other_ec_kwh") if base_existing else None)
+                )
+                final_pt_cnt = max(
+                    int(raw_t.get("point_count") or 0),
+                    int(base_existing.get("point_count") or 0) if base_existing else 0,
+                )
+                final_upd_ms = max(inc_upd_ms, ex_upd_ms)
+
+                row_values = (
+                    tid,
+                    t_vin,
+                    status,
+                    s_ms,
+                    e_ms,
+                    raw_t.get("start_lat"),
+                    raw_t.get("start_lon"),
+                    raw_t.get("end_lat"),
+                    raw_t.get("end_lon"),
+                    raw_t.get("start_mileage"),
+                    raw_t.get("end_mileage"),
+                    float(raw_t.get("distance_km") or 0.0),
+                    raw_t.get("start_soc"),
+                    raw_t.get("end_soc"),
+                    raw_t.get("start_fuel_soc"),
+                    raw_t.get("end_fuel_soc"),
+                    raw_t.get("net_fuel_drop_pct"),
+                    raw_t.get("refueled_gain_pct"),
+                    final_s_loc,
+                    final_e_loc,
+                    final_drv_ec,
+                    final_ac_ec,
+                    final_oth_ec,
+                    int(raw_t.get("ec_checked_count") or 0),
+                    int(raw_t.get("ec_checked_at_ms") or 0),
+                    float(raw_t.get("max_speed_kmh") or 0.0),
+                    final_pt_cnt,
+                    inc_cre_ms,
+                    final_upd_ms,
+                )
+
+                if row_at_id is None:
+                    cur.execute(insert_trip_sql, row_values)
+                    explicit_trip_inserted = True
+                    if legacy_dup is not None:
+                        old_id = int(legacy_dup["id"])
+                        cur.execute(
+                            self._sql("UPDATE track_points SET trip_id = %s WHERE trip_id = %s"),
+                            (tid, old_id),
+                        )
+                        cur.execute(self._sql("DELETE FROM trips WHERE id = %s"), (old_id,))
+                else:
+                    set_expr = ", ".join([f"{col} = %s" for col in trip_cols[1:]])
+                    cur.execute(
+                        self._sql(f"UPDATE trips SET {set_expr} WHERE id = %s"),
+                        tuple(list(row_values[1:]) + [tid]),
+                    )
+                trips_upserted += 1
+
+            if explicit_trip_inserted and not self.is_sqlite:
+                cur.execute(
+                    "SELECT setval(pg_get_serial_sequence('trips', 'id'), COALESCE((SELECT MAX(id) FROM trips), 1), true)"
+                )
+
+            # 3. 按 (trip_id, ts_ms) 幂等追加轨迹点
+            pts_by_tid: Dict[int, List[Dict[str, Any]]] = {}
+            for raw_p in point_items:
+                if not isinstance(raw_p, dict):
+                    continue
+                try:
+                    p_tid = int(raw_p.get("trip_id") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if p_tid > 0:
+                    pts_by_tid.setdefault(p_tid, []).append(raw_p)
+
+            for p_tid, p_list in pts_by_tid.items():
+                cur.execute(self._sql("SELECT vin, point_count FROM trips WHERE id = %s"), (p_tid,))
+                parent_row = cur.fetchone()
+                if parent_row is None:
+                    continue
+                parent_vin = str(parent_row["vin"] or "")
+                stored_pt_cnt = int(parent_row["point_count"] or 0)
+                cur.execute(self._sql("SELECT ts_ms FROM track_points WHERE trip_id = %s"), (p_tid,))
+                existing_ts = {int(r["ts_ms"]) for r in cur.fetchall()}
+                added_here = 0
+                for raw_p in sorted(p_list, key=lambda x: int(x.get("ts_ms") or 0)):
+                    try:
+                        p_ts = int(raw_p["ts_ms"])
+                        p_lat = float(raw_p["lat"])
+                        p_lon = float(raw_p["lon"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if p_ts <= 0 or p_ts in existing_ts:
+                        continue
+                    p_vin = str(raw_p.get("vin") or parent_vin).strip() or parent_vin
+                    cur.execute(
+                        insert_pt_sql,
+                        (
+                            p_tid,
+                            p_vin,
+                            p_ts,
+                            p_lat,
+                            p_lon,
+                            raw_p.get("speed_kmh"),
+                            raw_p.get("soc"),
+                            raw_p.get("mileage_km"),
+                            str(raw_p.get("gear") or ""),
+                            str(raw_p.get("coord_system") or "GCJ02"),
+                            raw_p.get("voltage_v"),
+                            raw_p.get("current_a"),
+                            raw_p.get("battery_temp_c"),
+                            raw_p.get("interior_temp_c"),
+                            raw_p.get("thermal_active"),
+                            raw_p.get("fuel_soc"),
+                        ),
+                    )
+                    existing_ts.add(p_ts)
+                    added_here += 1
+                    points_inserted += 1
+                if len(existing_ts) > stored_pt_cnt:
+                    cur.execute(
+                        self._sql("UPDATE trips SET point_count = %s WHERE id = %s"),
+                        (len(existing_ts), p_tid),
+                    )
+
+            # 4. 驻车掉电幂等同步
+            for raw_d in drain_items:
+                if not isinstance(raw_d, dict):
+                    continue
+                d_vin = str(raw_d.get("vin") or "").strip()
+                try:
+                    ds_ms = int(raw_d["start_time_ms"])
+                    de_ms = int(raw_d["end_time_ms"])
+                    dur_h = float(raw_d["duration_hours"])
+                    s_soc = float(raw_d["start_soc"])
+                    e_soc = float(raw_d["end_soc"])
+                    drop_pct = float(raw_d["soc_drop_pct"])
+                    e_kwh = float(raw_d["energy_kwh"])
+                    sentry_r = float(raw_d.get("sentry_active_ratio") or 0.0)
+                    cre_ms = int(raw_d.get("created_at_ms") or de_ms)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not d_vin or ds_ms <= 0 or de_ms < ds_ms:
+                    continue
+                cur.execute(
+                    self._sql(
+                        """
+                        SELECT id FROM parked_drain_logs
+                        WHERE vin = %s AND ABS(start_time_ms - %s) <= 180000
+                        ORDER BY id DESC LIMIT 1
+                        """
+                    ),
+                    (d_vin, ds_ms),
+                )
+                ex_drain = cur.fetchone()
+                if ex_drain is not None:
+                    cur.execute(
+                        self._sql(
+                            """
+                            UPDATE parked_drain_logs SET
+                                end_time_ms = %s,
+                                duration_hours = %s,
+                                start_soc = %s,
+                                end_soc = %s,
+                                soc_drop_pct = %s,
+                                energy_kwh = %s,
+                                sentry_active_ratio = %s,
+                                min_battery_temp_c = COALESCE(%s, min_battery_temp_c),
+                                odometer_km = COALESCE(%s, odometer_km),
+                                created_at_ms = %s
+                            WHERE id = %s
+                            """
+                        ),
+                        (
+                            de_ms,
+                            dur_h,
+                            s_soc,
+                            e_soc,
+                            drop_pct,
+                            e_kwh,
+                            sentry_r,
+                            raw_d.get("min_battery_temp_c"),
+                            raw_d.get("odometer_km"),
+                            cre_ms,
+                            int(ex_drain["id"]),
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        self._sql(
+                            """
+                            INSERT INTO parked_drain_logs (
+                                vin, start_time_ms, end_time_ms, duration_hours,
+                                start_soc, end_soc, soc_drop_pct, energy_kwh,
+                                sentry_active_ratio, min_battery_temp_c, odometer_km, created_at_ms
+                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            """
+                        ),
+                        (
+                            d_vin,
+                            ds_ms,
+                            de_ms,
+                            dur_h,
+                            s_soc,
+                            e_soc,
+                            drop_pct,
+                            e_kwh,
+                            sentry_r,
+                            raw_d.get("min_battery_temp_c"),
+                            raw_d.get("odometer_km"),
+                            cre_ms,
+                        ),
+                    )
+                drains_upserted += 1
+
+            cur.close()
+            return {
+                "deleted_applied": deleted_applied,
+                "trips_upserted": trips_upserted,
+                "points_inserted": points_inserted,
+                "drains_upserted": drains_upserted,
+            }
+
+        with self._write_lock:
+            stats = self._run_with_retry(_exec_core)
+
+        health_upserted = 0
+        for hs in health_items:
+            if not isinstance(hs, dict):
+                continue
+            h_vin = str(hs.get("vin") or "").strip()
+            h_day = str(hs.get("day_key") or "").strip()
+            try:
+                h_ts = int(hs.get("ts_ms") or 0)
+            except (TypeError, ValueError):
+                continue
+            if h_vin and h_day and h_ts > 0:
+                self.upsert_health_snapshot(
+                    vin=h_vin,
+                    day_key=h_day,
+                    ts_ms=h_ts,
+                    lf_kpa=hs.get("lf_kpa"),
+                    rf_kpa=hs.get("rf_kpa"),
+                    lr_kpa=hs.get("lr_kpa"),
+                    rr_kpa=hs.get("rr_kpa"),
+                    min_battery_temp_c=hs.get("min_battery_temp_c"),
+                    odometer_km=hs.get("odometer_km"),
+                )
+                health_upserted += 1
+
+        profiles_synced = 0
+        for p_item in profile_items:
+            if not isinstance(p_item, dict):
+                continue
+            p_vin = str(p_item.get("vin") or "").strip()
+            prof = p_item.get("profile")
+            if p_vin and isinstance(prof, dict):
+                self.sync_vehicle_profile(vin=p_vin, profile=prof)
+                profiles_synced += 1
+
+        ledgers_synced = 0
+        for l_item in ledger_items:
+            if not isinstance(l_item, dict):
+                continue
+            l_vin = str(l_item.get("vin") or "").strip()
+            if not l_vin:
+                continue
+            self.sync_charge_ledger(
+                vin=l_vin,
+                anchor=l_item.get("anchor") if isinstance(l_item.get("anchor"), dict) else None,
+                cycles=l_item.get("cycles") if isinstance(l_item.get("cycles"), list) else None,
+                pricing=l_item.get("pricing") if isinstance(l_item.get("pricing"), dict) else None,
+            )
+            ledgers_synced += 1
+
+        if (
+            stats["deleted_applied"] > 0
+            or stats["trips_upserted"] > 0
+            or stats["points_inserted"] > 0
+            or stats["drains_upserted"] > 0
+        ):
+            with self._lock:
+                self._active_trip_by_vin.clear()
+                self._last_point_by_trip_id.clear()
+                self._stats_cache.clear()
+            self._bump_revision("mirror")
+
+        return {
+            **stats,
+            "health_upserted": health_upserted,
+            "profiles_synced": profiles_synced,
+            "ledgers_synced": ledgers_synced,
+        }
+
+    def settle_or_prune_orphan_local_active_trips(self) -> Dict[str, int]:
+        """镜像节点首次切换角色时，收口本地此前因 405 断采遗留的孤立 active 行程（有效行程归档保留，空壳草稿清理）。"""
+        ts_now = now_ms()
+
+        def _exec(conn: Any) -> Tuple[int, int]:
+            cur = conn.cursor()
+            cur.execute("SELECT id, distance_km, point_count, start_time_ms, end_time_ms FROM trips WHERE status = 'active'")
+            actives = [dict(r) for r in cur.fetchall()]
+            settled = 0
+            pruned = 0
+            for row in actives:
+                tid = int(row["id"])
+                pts = int(row.get("point_count") or 0)
+                dist = float(row.get("distance_km") or 0.0)
+                if pts >= 2 or dist >= 0.2:
+                    end_ms = max(int(row.get("start_time_ms") or ts_now), int(row.get("end_time_ms") or 0))
+                    cur.execute(
+                        self._sql("UPDATE trips SET status = 'completed', end_time_ms = %s, updated_at_ms = %s WHERE id = %s"),
+                        (end_ms, ts_now, tid),
+                    )
+                    settled += 1
+                else:
+                    cur.execute(self._sql("DELETE FROM trips WHERE id = %s"), (tid,))
+                    pruned += 1
+            cur.close()
+            return settled, pruned
+
+        with self._write_lock:
+            settled_cnt, pruned_cnt = self._run_with_retry(_exec)
+        if settled_cnt > 0 or pruned_cnt > 0:
+            with self._lock:
+                self._active_trip_by_vin.clear()
+                self._last_point_by_trip_id.clear()
+                self._stats_cache.clear()
+            self._bump_revision("trips")
+        return {"settled": settled_cnt, "pruned": pruned_cnt}
+
+    def export_completed_archive_for_seed(self, batch_trips: int = 25) -> Dict[str, Any]:
+        """导出本地已完结行程归档分片、车况快照、爱车档案与充电账本（用于镜像首次启动时将本地独有历史记录无损合并回上游主库）。"""
+        safe_batch = max(1, min(int(batch_trips), 50))
+
+        def _exec(conn: Any) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+            cur = conn.cursor()
+            cur.execute(
+                """
+                SELECT * FROM trips
+                WHERE status = 'completed'
+                ORDER BY start_time_ms ASC, id ASC
+                """
+            )
+            completed_trips = [dict(r) for r in cur.fetchall()]
+            for t in completed_trips:
+                cur.execute(
+                    self._sql(
+                        """
+                        SELECT ts_ms, lat, lon, speed_kmh, soc, mileage_km, gear, coord_system,
+                               voltage_v, current_a, battery_temp_c, interior_temp_c, thermal_active, fuel_soc
+                        FROM track_points
+                        WHERE trip_id = %s
+                        ORDER BY ts_ms ASC
+                        """
+                    ),
+                    (int(t["id"]),),
+                )
+                t["points"] = [dict(p) for p in cur.fetchall()]
+
+            cur.execute("SELECT * FROM vehicle_health_snapshots ORDER BY ts_ms ASC")
+            health_all = [dict(r) for r in cur.fetchall()]
+
+            vins: set[str] = {str(t.get("vin") or "").strip() for t in completed_trips if str(t.get("vin") or "").strip()}
+            for tbl in ("vehicle_profiles", "charge_cycles", "charge_anchors", "charge_price_configs"):
+                cur.execute(f"SELECT DISTINCT vin FROM {tbl}")
+                for vr in cur.fetchall():
+                    v_str = str(vr["vin"] or "").strip()
+                    if v_str:
+                        vins.add(v_str)
+            cur.close()
+            return completed_trips, health_all, sorted(vins)
+
+        trips_all, health_all, all_vins = self._run_with_retry(_exec)
+        trip_batches: List[List[Dict[str, Any]]] = []
+        cur_batch: List[Dict[str, Any]] = []
+        cur_pts = 0
+        for t in trips_all:
+            pt_len = len(t.get("points") or [])
+            if cur_batch and (len(cur_batch) >= safe_batch or cur_pts + pt_len > 3000):
+                trip_batches.append(cur_batch)
+                cur_batch = []
+                cur_pts = 0
+            cur_batch.append(t)
+            cur_pts += pt_len
+        if cur_batch:
+            trip_batches.append(cur_batch)
+
+        profiles_by_vin: Dict[str, Dict[str, Any]] = {}
+        ledgers_by_vin: Dict[str, Dict[str, Any]] = {}
+        for v in all_vins:
+            prof = self.get_vehicle_profile(v)
+            if isinstance(prof, dict):
+                profiles_by_vin[v] = prof
+            ledger = self.get_charge_ledger(v, max_cycles=self.MAX_STORED_CHARGE_CYCLES)
+            if ledger.get("anchor") or ledger.get("cycles") or ledger.get("pricing"):
+                ledgers_by_vin[v] = ledger
+
+        return {
+            "trip_batches": trip_batches,
+            "health_snapshots": health_all,
+            "profiles_by_vin": profiles_by_vin,
+            "ledgers_by_vin": ledgers_by_vin,
+        }

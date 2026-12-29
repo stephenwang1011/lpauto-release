@@ -2347,13 +2347,17 @@ _DASHBOARD_HTML_TEMPLATE = r"""<!DOCTYPE html>
   function renderTopBar() {
     const poller = (statusData && statusData.poller) || {};
     const sess = (statusData && statusData.session) || {};
+    const mirror = (statusData && statusData.mirror) || null;
+    const isMirrorNode = !!(mirror && mirror.enabled && mirror.role === "mirror");
+    const upstreamDown = isMirrorNode && mirror.upstream_ok === false;
     const paused = !!poller.paused;
     const wafCooling = !!poller.waf_circuit_open;
-    $("pollerDot").className = "status-dot" + ((paused || wafCooling) ? " paused" : "");
+    $("pollerDot").className = "status-dot" + ((paused || wafCooling || upstreamDown) ? " paused" : "");
     const car = sess.car_type ? (" · " + sess.car_type) : "";
     const ver = (statusData && statusData.server_version) ? (" · v" + statusData.server_version) : "";
-    const role = !sess.logged_in ? "待同步凭据" : (paused ? "已暂停" : (wafCooling ? "WAF避险冷却中" : "采集中"));
-    $("roleBadge").textContent = role + car + ver;
+    const baseRole = !sess.logged_in ? "待同步凭据" : (paused ? "已暂停" : (wafCooling ? "WAF避险冷却中" : "采集中"));
+    const mirrorPrefix = isMirrorNode ? (upstreamDown ? "镜像 · 上游重连中 · " : "镜像加速 · ") : "";
+    $("roleBadge").textContent = mirrorPrefix + baseRole + car + ver;
 
     renderLiveVehicleTopBar();
 
