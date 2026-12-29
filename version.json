@@ -1,9 +1,9 @@
 {
-  "versionName": "6.4.17",
-  "versionCode": 6004017,
-  "tagName": "v6.4.17",
-  "publishedAt": "2026-12-27T07:07:46Z",
-  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.4.17/-6.4.17.apk",
-  "sha256": "269ef2a26b38cb867c6c122413d035188648553ec807a26247b7fa30c33a254c",
-  "updateDescription": "1. 修复行程中途挂 P 挡通电临停或半路打开 App 时，出发起点地名被中途停靠点覆盖的问题，并自动按云端首点真实坐标校准治愈已受影响的行程地名\n2. 轨迹服务端同步升级至 v6.4.17：修复延迟唤醒借用驻车种子点（SEED_AND_START）时起点逆地理编码取点偏移问题\n3. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
+  "versionName": "6.5.0",
+  "versionCode": 6005000,
+  "tagName": "v6.5.0",
+  "publishedAt": "2026-12-29T07:36:49Z",
+  "downloadUrl": "https://github.com/stephenwang1011/lpauto-release/releases/download/v6.5.0/-6.5.0.apk",
+  "sha256": "c40350754c54d4b482216ad21a5333a832ff02cf8ed33c2ca6db5ed2585eae0c",
+  "updateDescription": "1. 修复 2022 款 C01 等老平台车型锁车 N 挡行程驻车结算及充后里程越开越少的问题，新增近 7 日收盘总里程自动校准\n2. 充后里程「本次充电后 · 使用中」支持手动校准已行驶公里数与恢复自动计算，并支持多端云同步与下次充电自动封账\n3. 优化动力模式手动切换重算逻辑，并同步升级云端轨迹采集服务至 v6.4.21\n4. ⚠️ 若旧版无法应用内更新，请点击或浏览器打开手动下载：https://www.pgyer.com/lingpaozhikong"
 }
